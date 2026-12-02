@@ -43,14 +43,14 @@ android {
 
     productFlavors {
         // Production identity — installs over the existing release build.
-        create("canon") {
+        create("production") {
             dimension = "variant"
             applicationId = "com.canon.mobileprint.flutter"
             manifestPlaceholders["appLabel"] = "Canon Mobile Print"
             resValue("string", "print_service_vendor", "Canon")
         }
         // Sibling install for A/B comparison: distinct id, label and icon.
-        create("canonDev") {
+        create("dev") {
             dimension = "variant"
             applicationId = "com.canon.mobileprint.flutter.dev"
             manifestPlaceholders["appLabel"] = "Canon Print DEV"

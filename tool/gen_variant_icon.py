@@ -5,14 +5,14 @@ Reads the production icon layers and re-tints them into a clearly distinct
 teal/amber scheme with a "DEV" badge, so the variant is easy to tell apart
 from the installed release on the same launcher.
 
-Outputs into android/app/src/canonDev/res/ which is only used by the
-`canonDev` product flavor.
+Outputs into android/app/src/dev/res/ which is only used by the
+`dev` product flavor.
 """
 from PIL import Image, ImageDraw, ImageFont
 import os
 
 RES = "android/app/src/main/res"
-OUT = "android/app/src/canonDev/res"
+OUT = "android/app/src/dev/res"
 
 BG_TOP = (10, 61, 74)       # deep teal
 BG_BOTTOM = (5, 26, 34)     # near-black teal

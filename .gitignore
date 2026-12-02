@@ -10,5 +10,5 @@ android/key.properties
 /target
 
 # Variant launcher icons are generated from tool/gen_variant_icon.py
-android/app/src/canonDev/res/
+android/app/src/dev/res/
 android/.gradle/
