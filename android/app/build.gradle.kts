@@ -22,14 +22,40 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    buildFeatures {
+        resValues = true
+    }
+
     defaultConfig {
         applicationId = "com.canon.mobileprint.flutter"
         minSdk = 24
         targetSdk = 34
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        // Overridden per flavor below; the default keeps the historical label.
+        manifestPlaceholders["appLabel"] = "Canon Mobile Print"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
+    }
+
+    flavorDimensions += "variant"
+
+    productFlavors {
+        // Production identity — installs over the existing release build.
+        create("canon") {
+            dimension = "variant"
+            applicationId = "com.canon.mobileprint.flutter"
+            manifestPlaceholders["appLabel"] = "Canon Mobile Print"
+            resValue("string", "print_service_vendor", "Canon")
+        }
+        // Sibling install for A/B comparison: distinct id, label and icon.
+        create("canonDev") {
+            dimension = "variant"
+            applicationId = "com.canon.mobileprint.flutter.dev"
+            manifestPlaceholders["appLabel"] = "Canon Print DEV"
+            resValue("string", "print_service_vendor", "Canon DEV")
+            versionNameSuffix = "-dev"
         }
     }
 
@@ -37,9 +63,9 @@ android {
         val storePath = keyProps.getProperty("storeFile")
         val alias = keyProps.getProperty("keyAlias")
         val pass = keyProps.getProperty("storePassword")
-        if (!storePath.isNullOrBlank() && !alias.isNullOrBlank() && !pass.isNullOrBlank()) {
+                if (!storePath.isNullOrBlank() && !alias.isNullOrBlank() && !pass.isNullOrBlank()) {
             create("release") {
-                storeFile = file(storePath)
+                storeFile = rootProject.file(storePath)
                 keyAlias = alias
                 storePassword = pass
                 keyPassword = keyProps.getProperty("keyPassword") ?: pass
