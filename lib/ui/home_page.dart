@@ -7,6 +7,8 @@ import '../models/print_settings.dart';
 import '../services/canon_bridge.dart';
 import 'fullscreen_inspect.dart';
 import 'widgets/app_icons.dart';
+import 'widgets/home_header.dart';
+import 'widgets/launch_splash.dart';
 import 'widgets/oneui_components.dart';
 import 'widgets/printer_logo.dart';
 
@@ -674,7 +676,10 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        _buildHeader(statusCol),
+                        HomeHeader(
+                          statusColor: statusCol,
+                          badgeText: _badgeText(),
+                        ),
                         const SizedBox(height: 14),
                         _buildPrinterCard(),
                         const SizedBox(height: 12),
@@ -689,85 +694,16 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
               ],
             ),
           ),
-          if (_splashVisible) _buildLaunchSplash(),
+          if (_splashVisible)
+            LaunchSplash(
+              animation: _splashAnim,
+              onDismiss: () => setState(() => _splashVisible = false),
+            ),
         ],
       ),
     );
   }
 
-  Widget _buildHeader(Color statusCol) {
-    return Row(
-      children: [
-        const MinimalPrinterLogo(size: 38, progress: 1.0),
-        const SizedBox(width: 10),
-        const Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                'Canon Mobile Print',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 20,
-                  fontWeight: FontWeight.bold,
-                  color: OneUiColors.textPrimary,
-                ),
-              ),
-              Text(
-                'Direct USB OTG • CAPT & UFR II LT',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 11.5,
-                  color: OneUiColors.textSecondary,
-                ),
-              ),
-            ],
-          ),
-        ),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-          decoration: BoxDecoration(
-            color: statusCol.withValues(alpha: 0.12),
-            borderRadius: BorderRadius.circular(20),
-            border: Border.all(
-              color: statusCol.withValues(alpha: 0.34),
-              width: 1,
-            ),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 7,
-                height: 7,
-                decoration: BoxDecoration(
-                  color: statusCol,
-                  shape: BoxShape.circle,
-                  boxShadow: [
-                    BoxShadow(
-                      color: statusCol.withValues(alpha: 0.45),
-                      blurRadius: 6,
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 7),
-              Text(
-                _badgeText(),
-                style: TextStyle(
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w600,
-                  color: statusCol,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ],
-    );
-  }
 
   Widget _buildPrinterCard() {
     return OneUiCard(
@@ -1888,21 +1824,4 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
     );
   }
 
-  Widget _buildLaunchSplash() {
-    final v = _splashAnim.value;
-    final drawProgress = (v / 0.78).clamp(0.0, 1.0);
-    final opacity = v <= 0.78 ? 1.0 : (1.0 - ((v - 0.78) / 0.22)).clamp(0.0, 1.0);
-    return GestureDetector(
-      onTap: () => setState(() => _splashVisible = false),
-      child: Opacity(
-        opacity: opacity,
-        child: Container(
-          color: OneUiColors.bgBlack,
-          child: Center(
-            child: MinimalPrinterLogo(size: 92, progress: drawProgress),
-          ),
-        ),
-      ),
-    );
-  }
 }
