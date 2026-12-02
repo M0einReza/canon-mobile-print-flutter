@@ -1,0 +1,196 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
+
+import '../models/print_settings.dart';
+
+sealed class CanonBridgeEvent {}
+
+class UsbChangedEvent extends CanonBridgeEvent {}
+
+class DocumentLoadingEvent extends CanonBridgeEvent {
+  DocumentLoadingEvent(this.name);
+  final String name;
+}
+
+class DocumentOpenedEvent extends CanonBridgeEvent {
+  DocumentOpenedEvent({this.doc, this.error});
+  final LoadedDocumentInfo? doc;
+  final String? error;
+}
+
+class PrintProgressEvent extends CanonBridgeEvent {
+  PrintProgressEvent(this.pct, this.message);
+  final int pct;
+  final String message;
+}
+
+class CanonBridge {
+  CanonBridge._();
+
+  static const _method = MethodChannel('com.canon.mobileprint.flutter/bridge');
+  static const _events = EventChannel('com.canon.mobileprint.flutter/events');
+
+  static Stream<CanonBridgeEvent>? _eventStream;
+
+  static Stream<CanonBridgeEvent> get events {
+    _eventStream ??= _events
+        .receiveBroadcastStream()
+        .map<CanonBridgeEvent?>((raw) {
+          if (raw is! Map) return null;
+          switch (raw['type']) {
+            case 'usbChanged':
+              return UsbChangedEvent();
+            case 'docLoading':
+              return DocumentLoadingEvent((raw['name'] as String?) ?? 'document');
+            case 'docOpened':
+              final err = raw['error'] as String?;
+              if (err != null && err.isNotEmpty) {
+                return DocumentOpenedEvent(error: err);
+              }
+              return DocumentOpenedEvent(
+                doc: LoadedDocumentInfo(
+                  name: (raw['name'] as String?) ?? 'document',
+                  pageCount: (raw['pageCount'] as num?)?.toInt() ?? 1,
+                ),
+              );
+            case 'printProgress':
+              return PrintProgressEvent(
+                (raw['pct'] as num?)?.toInt() ?? 0,
+                (raw['message'] as String?) ?? '',
+              );
+            default:
+              return null;
+          }
+        })
+        .where((e) => e != null)
+        .cast<CanonBridgeEvent>()
+        .asBroadcastStream();
+    return _eventStream!;
+  }
+
+  static Future<List<UsbPrinterInfo>> scanPrinters() async {
+    final res = await _method.invokeMethod<List<Object?>>('scanPrinters');
+    if (res == null) return const [];
+    return res
+        .whereType<Map<Object?, Object?>>()
+        .map(UsbPrinterInfo.fromMap)
+        .toList();
+  }
+
+  static Future<bool> requestPermission(int deviceId) async {
+    final res = await _method.invokeMethod<bool>(
+      'requestPermission',
+      {'deviceId': deviceId},
+    );
+    return res ?? false;
+  }
+
+  static Future<(bool, String)> checkPrinterStatus(
+    int deviceId,
+    PrinterModel model,
+  ) async {
+    final res = await _method.invokeMethod<Map<Object?, Object?>>(
+      'checkPrinterStatus',
+      {'deviceId': deviceId, 'modelIdx': model.nativeIdx},
+    );
+    if (res == null) return (false, 'Status unavailable');
+    final ok = (res['ok'] as bool?) ?? false;
+    final msg = (res['message'] as String?) ?? 'Unknown status';
+    return (ok, msg);
+  }
+
+  static Future<void> pickDocument() async {
+    await _method.invokeMethod<void>('pickDocument');
+  }
+
+  static Future<LoadedDocumentInfo?> takePendingDocument() async {
+    final res = await _method.invokeMethod<Map<Object?, Object?>>('takePendingDocument');
+    if (res == null) return null;
+    final err = res['error'] as String?;
+    if (err != null && err.isNotEmpty) {
+      throw Exception(err);
+    }
+    final name = res['name'] as String?;
+    final count = (res['pageCount'] as num?)?.toInt();
+    if (name == null || count == null) return null;
+    return LoadedDocumentInfo(name: name, pageCount: count);
+  }
+
+  static Future<void> clearDocument() async {
+    await _method.invokeMethod<void>('clearDocument');
+  }
+
+  static Future<String?> validatePageRange(String range, int maxPages) async {
+    return _method.invokeMethod<String>(
+      'validatePageRange',
+      {'range': range, 'maxPages': maxPages},
+    );
+  }
+
+  static Future<Uint8List?> renderPreviewPng({
+    required int sheetStartPage,
+    required PrintSettings settings,
+    required bool useLoadedDoc,
+    required int seq,
+  }) async {
+    return _method.invokeMethod<Uint8List>('renderPreview', {
+      'seq': seq,
+      'sheetStartPage': sheetStartPage,
+      'modelIdx': settings.model.nativeIdx,
+      'paperIdx': settings.paper.nativeIdx,
+      'scaleIdx': settings.scale.nativeIdx,
+      'orientIdx': settings.orientation.nativeIdx,
+      'marginIdx': settings.margins.nativeIdx,
+      'qualityIdx': settings.quality.nativeIdx,
+      'darkness': settings.darkness,
+      'nupCount': settings.nup.count,
+      'cropL': settings.crop.left,
+      'cropT': settings.crop.top,
+      'cropR': settings.crop.right,
+      'cropB': settings.crop.bottom,
+      'useLoadedDoc': useLoadedDoc,
+    });
+  }
+
+  static Future<String> startPrintJob({
+    required int deviceId,
+    required PrintSettings settings,
+    required bool useLoadedDoc,
+  }) async {
+    final msg = await _method.invokeMethod<String>('startPrintJob', {
+      'deviceId': deviceId,
+      'copies': settings.copies,
+      'rangeStr': settings.pageRange,
+      'pageOrderIdx': settings.pageOrder.nativeIdx,
+      'duplexIdx': settings.effectiveDuplex.nativeIdx,
+      'modelIdx': settings.model.nativeIdx,
+      'paperIdx': settings.paper.nativeIdx,
+      'scaleIdx': settings.scale.nativeIdx,
+      'orientIdx': settings.orientation.nativeIdx,
+      'marginIdx': settings.margins.nativeIdx,
+      'qualityIdx': settings.quality.nativeIdx,
+      'darkness': settings.darkness,
+      'nupCount': settings.nup.count,
+      'cropL': settings.crop.left,
+      'cropT': settings.crop.top,
+      'cropR': settings.crop.right,
+      'cropB': settings.crop.bottom,
+      'useLoadedDoc': useLoadedDoc,
+    });
+    return msg ?? 'Print completed';
+  }
+
+  static Future<void> cancelPrint() async {
+    await _method.invokeMethod<void>('cancelPrint');
+  }
+
+  static Future<PrintSettings> loadPrefs() async {
+    final raw = await _method.invokeMethod<String>('loadPrefs');
+    return PrintSettings.fromPrefsJson(raw ?? '');
+  }
+
+  static Future<void> savePrefs(PrintSettings settings) async {
+    await _method.invokeMethod<void>('savePrefs', {'json': settings.toPrefsJson()});
+  }
+}

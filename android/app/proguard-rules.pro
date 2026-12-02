@@ -1,0 +1,2 @@
+-keep class com.canon.mobileprint.flutter.** { *; }
+-keep interface com.canon.mobileprint.flutter.** { *; }
