@@ -4,6 +4,7 @@
 .packages
 build/
 android/key.properties
+android/local.properties
 *.jks
 *.keystore
 *.pass
