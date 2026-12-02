@@ -386,7 +386,9 @@ mod android_pdf {
                 page_count,
             });
         }
-        let session = guard.as_ref().unwrap();
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| JErr("PDF session cache empty after open".to_string()))?;
         let res = f(env, session.renderer.as_obj(), session.page_count);
         if res.is_err() {
             if let Some(old) = guard.take() {
@@ -449,7 +451,9 @@ mod android_pdf {
                         .map_err(|e| JErr(format!("Page object error: {e}")))?;
                     page_opt = Some(page);
 
-                    let page_ref = page_opt.as_ref().unwrap();
+                    let page_ref = page_opt
+                        .as_ref()
+                        .ok_or_else(|| JErr("openPage returned null".to_string()))?;
                     let src_w = env
                         .call_method(page_ref, "getWidth", "()I", &[])
                         .and_then(|v| v.i())
@@ -487,7 +491,9 @@ mod android_pdf {
                         .l()
                         .map_err(|e| JErr(format!("Bitmap obj error: {e}")))?;
                     bmp_opt = Some(bmp);
-                    let bmp_ref = bmp_opt.as_ref().unwrap();
+                    let bmp_ref = bmp_opt
+                        .as_ref()
+                        .ok_or_else(|| JErr("createBitmap returned null".to_string()))?;
 
                     let base_matrix = env
                         .new_object("android/graphics/Matrix", "()V", &[])

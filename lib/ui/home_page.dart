@@ -47,7 +47,8 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
   int _scanCount = 0;
   String? _scanBadge;
   bool _scanBadgeOk = false;
-  String _statusMessage = 'Connect Canon printer via USB OTG or pick a document';
+  String _statusMessage =
+      'Connect Canon printer via USB OTG or pick a document';
 
   bool _splashVisible = true;
   late final AnimationController _splashAnim;
@@ -59,14 +60,15 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
   @override
   void initState() {
     super.initState();
-    _splashAnim = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 780),
-    )
-      ..addListener(() => setState(() {}))
-      ..forward().whenComplete(() {
-        if (mounted) setState(() => _splashVisible = false);
-      });
+    _splashAnim =
+        AnimationController(
+            vsync: this,
+            duration: const Duration(milliseconds: 780),
+          )
+          ..addListener(() => setState(() {}))
+          ..forward().whenComplete(() {
+            if (mounted) setState(() => _splashVisible = false);
+          });
 
     _loadPulseAnim = AnimationController(
       vsync: this,
@@ -139,6 +141,11 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
           _phase = event.pct <= 10 ? _JobPhase.rendering : _JobPhase.sending;
           _progressPct = event.pct;
           _statusMessage = event.message;
+        });
+      case RecoverableErrorEvent():
+        // Native recovered, but the user should still see the failure.
+        setState(() {
+          _statusMessage = '${event.where} failed: ${event.message}';
         });
     }
   }
@@ -299,7 +306,11 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
     }
   }
 
-  void _updateSettings(PrintSettings next, {bool persist = true, bool reRender = true}) {
+  void _updateSettings(
+    PrintSettings next, {
+    bool persist = true,
+    bool reRender = true,
+  }) {
     setState(() => _settings = next);
     if (persist) CanonBridge.savePrefs(next);
     if (reRender) _refreshPreview();
@@ -327,13 +338,10 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
         _scanBadge = ok ? 'Ready: ${model.shortName}' : msg;
         _scanBadgeOk = ok;
         if (_phase != _JobPhase.sending && _phase != _JobPhase.rendering) {
-          _statusMessage = ok
-              ? 'Connected (${model.shortName}) — $msg'
-              : msg;
+          _statusMessage = ok ? 'Connected (${model.shortName}) — $msg' : msg;
         }
       });
-    } catch (_) {
-    }
+    } catch (_) {}
   }
 
   String _friendlyError(Object e) {
@@ -361,7 +369,10 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
         ),
         content: Text(
           message,
-          style: const TextStyle(color: OneUiColors.textSecondary, fontSize: 14),
+          style: const TextStyle(
+            color: OneUiColors.textSecondary,
+            fontSize: 14,
+          ),
         ),
         actions: [
           TextButton(
@@ -397,7 +408,10 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
     }
   }
 
-  Future<bool> _showManualDuplexFlipDialog(int oddSheets, int evenSheets) async {
+  Future<bool> _showManualDuplexFlipDialog(
+    int oddSheets,
+    int evenSheets,
+  ) async {
     if (!mounted) return false;
     final cont = await showDialog<bool>(
       context: context,
@@ -417,7 +431,10 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
         content: Text(
           'Pass 1 complete ($oddSheets odd sheet(s) printed).\n\n'
           'Take the printed stack, flip it without rotating, place it back in the tray, then tap Continue to print $evenSheets even sheet(s).',
-          style: const TextStyle(color: OneUiColors.textSecondary, fontSize: 13.5),
+          style: const TextStyle(
+            color: OneUiColors.textSecondary,
+            fontSize: 13.5,
+          ),
         ),
         actions: [
           TextButton(
@@ -446,7 +463,10 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
 
   Future<void> _startPrintJob(int deviceId) async {
     final docPages = _doc?.pageCount ?? 1;
-    final err = await CanonBridge.validatePageRange(_settings.pageRange, docPages);
+    final err = await CanonBridge.validatePageRange(
+      _settings.pageRange,
+      docPages,
+    );
     if (!mounted) return;
     if (err != null) {
       setState(() {
@@ -617,7 +637,9 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
     final step = _settings.nup.count;
     final start = _previewPage.clamp(0, (totalPages - 1).clamp(0, 100000));
     final end = (start + step).clamp(1, totalPages);
-    return end - start > 1 ? '${start + 1}-$end/$totalPages' : '${start + 1}/$totalPages';
+    return end - start > 1
+        ? '${start + 1}-$end/$totalPages'
+        : '${start + 1}/$totalPages';
   }
 
   String _summaryText() {
@@ -634,23 +656,25 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
   }
 
   Color _statusColor() => switch (_phase) {
-        _JobPhase.rendering || _JobPhase.sending => OneUiColors.blue,
-        _JobPhase.done => OneUiColors.green,
-        _JobPhase.failed => OneUiColors.red,
-        _JobPhase.idle => _usbConnected && _usbPermission
-            ? OneUiColors.green
-            : (_usbConnected ? OneUiColors.amber : OneUiColors.textSecondary),
-      };
+    _JobPhase.rendering || _JobPhase.sending => OneUiColors.blue,
+    _JobPhase.done => OneUiColors.green,
+    _JobPhase.failed => OneUiColors.red,
+    _JobPhase.idle =>
+      _usbConnected && _usbPermission
+          ? OneUiColors.green
+          : (_usbConnected ? OneUiColors.amber : OneUiColors.textSecondary),
+  };
 
   String _badgeText() => switch (_phase) {
-        _JobPhase.rendering => 'Rendering',
-        _JobPhase.sending => 'Sending',
-        _JobPhase.done => 'Printed',
-        _JobPhase.failed => 'Failed',
-        _JobPhase.idle => _usbConnected && _usbPermission
-            ? 'OTG Ready'
-            : (_usbConnected ? 'Grant USB' : 'Standby'),
-      };
+    _JobPhase.rendering => 'Rendering',
+    _JobPhase.sending => 'Sending',
+    _JobPhase.done => 'Printed',
+    _JobPhase.failed => 'Failed',
+    _JobPhase.idle =>
+      _usbConnected && _usbPermission
+          ? 'OTG Ready'
+          : (_usbConnected ? 'Grant USB' : 'Standby'),
+  };
 
   @override
   Widget build(BuildContext context) {
@@ -704,7 +728,6 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
     );
   }
 
-
   Widget _buildPrinterCard() {
     return OneUiCard(
       child: Column(
@@ -716,8 +739,9 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
               return Expanded(
                 child: Padding(
                   padding: EdgeInsets.only(
-                      right: m == PrinterModel.lbp1120 ? 5 : 0,
-                      left: m == PrinterModel.mf4120 ? 5 : 0),
+                    right: m == PrinterModel.lbp1120 ? 5 : 0,
+                    left: m == PrinterModel.mf4120 ? 5 : 0,
+                  ),
                   child: Material(
                     color: Colors.transparent,
                     borderRadius: BorderRadius.circular(18),
@@ -731,7 +755,9 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
                         duration: const Duration(milliseconds: 180),
                         curve: Curves.easeOutCubic,
                         padding: const EdgeInsets.symmetric(
-                            horizontal: 12, vertical: 11),
+                          horizontal: 12,
+                          vertical: 11,
+                        ),
                         decoration: BoxDecoration(
                           gradient: active
                               ? const LinearGradient(
@@ -760,8 +786,9 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
                           boxShadow: active
                               ? [
                                   BoxShadow(
-                                    color:
-                                        OneUiColors.blue.withValues(alpha: 0.16),
+                                    color: OneUiColors.blue.withValues(
+                                      alpha: 0.16,
+                                    ),
                                     blurRadius: 10,
                                     offset: const Offset(0, 3),
                                   ),
@@ -841,11 +868,16 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
                 Expanded(
                   child: GestureDetector(
                     onTap: (_detectedDeviceId != null && _usbPermission)
-                        ? () => _refreshPrinterStatus(_detectedDeviceId!, _settings.model)
+                        ? () => _refreshPrinterStatus(
+                            _detectedDeviceId!,
+                            _settings.model,
+                          )
                         : null,
                     child: Container(
-                      padding:
-                          const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 7,
+                      ),
                       decoration: BoxDecoration(
                         color: const Color(0xFF12141B),
                         borderRadius: BorderRadius.circular(14),
@@ -853,8 +885,8 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
                           color: _isScanningUsb
                               ? OneUiColors.blue.withValues(alpha: 0.65)
                               : (_scanBadgeOk
-                                  ? OneUiColors.green.withValues(alpha: 0.34)
-                                  : const Color(0xFF2B2D36)),
+                                    ? OneUiColors.green.withValues(alpha: 0.34)
+                                    : const Color(0xFF2B2D36)),
                         ),
                       ),
                       child: Text(
@@ -867,8 +899,8 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
                           color: _isScanningUsb
                               ? OneUiColors.blue
                               : (_scanBadgeOk
-                                  ? OneUiColors.green
-                                  : OneUiColors.amber),
+                                    ? OneUiColors.green
+                                    : OneUiColors.amber),
                         ),
                       ),
                     ),
@@ -894,8 +926,9 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
 
   Widget _buildDocumentCard(LoadedDocumentInfo? doc) {
     final step = _settings.nup.count;
-    final sheetEnd =
-        doc != null ? (_previewPage + step).clamp(1, doc.pageCount) : 1;
+    final sheetEnd = doc != null
+        ? (_previewPage + step).clamp(1, doc.pageCount)
+        : 1;
 
     return OneUiCard(
       child: AnimatedSize(
@@ -917,7 +950,9 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          doc != null ? summarizeFilename(doc.name, 26) : 'Document',
+                          doc != null
+                              ? summarizeFilename(doc.name, 26)
+                              : 'Document',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
@@ -929,8 +964,8 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
                         Text(
                           doc != null
                               ? (_settings.nup != NUpMode.one
-                                  ? '${doc.pageCount} p (${(doc.pageCount / _settings.nup.count).ceil()} sheets)'
-                                  : '${doc.pageCount} page(s)')
+                                    ? '${doc.pageCount} p (${(doc.pageCount / _settings.nup.count).ceil()} sheets)'
+                                    : '${doc.pageCount} page(s)')
                               : 'Supports PDF & photo(s) (2-in-1 / 4-in-1)',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
@@ -970,200 +1005,217 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
                 ],
               ),
             ),
-          if (_loadingDocName != null) ...[
-            const SizedBox(height: 16),
-            Center(
-              child: Column(
-                children: [
-                  AnimatedBuilder(
-                    animation: _loadPulseAnim,
-                    builder: (_, _) => MinimalPrinterLogo(
-                      size: 56,
-                      progress: 0.25 + 0.65 * _loadPulseAnim.value,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    'Loading ${summarizeFilename(_loadingDocName!, 22)}...',
-                    style: const TextStyle(
-                      fontSize: 12,
-                      color: OneUiColors.textSecondary,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 10),
-          ] else if (_previewPng != null) ...[
-            const SizedBox(height: 12),
-            SizedBox(
-              height: 328,
-              child: GestureDetector(
-                onTap: _openFullscreenInspect,
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(18),
-                  child: Container(
-                    color: const Color(0xFF0B0B0D),
-                    child: Stack(
-                      children: [
-                        Center(
-                          child: Hero(
-                            tag: 'sheet-preview',
-                            child: RepaintBoundary(
-                              child: AspectRatio(
-                                aspectRatio: 1.0 /
-                                    _settings.paper.aspectRatioFor(_settings.model),
-                                child: Container(
-                                  color: Colors.white,
-                                  padding: const EdgeInsets.all(4),
-                                  child: AnimatedSwitcher(
-                                    duration: const Duration(milliseconds: 150),
-                                    child: Image.memory(
-                                      _previewPng!,
-                                      key: ValueKey(_previewPage),
-                                      fit: BoxFit.contain,
-                                      filterQuality: FilterQuality.medium,
-                                      gaplessPlayback: true,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                        Positioned(
-                          right: 10,
-                          bottom: 10,
-                          child: Material(
-                            color: Colors.black.withValues(alpha: 0.50),
-                            borderRadius: BorderRadius.circular(14),
-                            child: InkWell(
-                              onTap: () {
-                                HapticFeedback.lightImpact();
-                                _openFullscreenInspect();
-                              },
-                              borderRadius: BorderRadius.circular(14),
-                              splashColor:
-                                  OneUiColors.blue.withValues(alpha: 0.30),
-                              highlightColor:
-                                  OneUiColors.blue.withValues(alpha: 0.16),
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                    horizontal: 11, vertical: 7),
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(14),
-                                  border: Border.all(
-                                    color: Colors.white.withValues(alpha: 0.24),
-                                    width: 1,
-                                  ),
-                                ),
-                                child: const Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    AppIcon(
-                                      AppIconId.zoomIn,
-                                      size: 15,
-                                      color: OneUiColors.textPrimary,
-                                    ),
-                                    SizedBox(width: 6),
-                                    Text(
-                                      'Zoom & Inspect',
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        fontWeight: FontWeight.w600,
-                                        color: OneUiColors.textPrimary,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-            if (doc != null && doc.pageCount > 1) ...[
-              const SizedBox(height: 10),
-              Align(
-                alignment: Alignment.centerRight,
-                child: OneUiStepper(
-                  leftLabel: '<',
-                  leftIcon: AppIconId.chevronLeft,
-                  leftEnabled: _previewPage > 0,
-                  onLeft: () {
-                    final next = (_previewPage - step).clamp(0, doc.pageCount - 1);
-                    setState(() => _previewPage = next);
-                    _renderSheet(next);
-                  },
-                  centerText: _pageStepperLabel(doc.pageCount),
-                  centerWidth: step > 1 ? 68 : 54,
-                  rightLabel: '>',
-                  rightIcon: AppIconId.chevronRight,
-                  rightEnabled: sheetEnd < doc.pageCount,
-                  onRight: () {
-                    final next = _previewPage + step;
-                    if (next >= doc.pageCount) return;
-                    setState(() => _previewPage = next);
-                    _renderSheet(next);
-                  },
-                ),
-              ),
-            ],
-          ] else if (doc == null) ...[
-            const SizedBox(height: 12),
-            GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: () => CanonBridge.pickDocument(),
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 18),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF111216),
-                  borderRadius: BorderRadius.circular(18),
-                  border: Border.all(color: const Color(0xFF2A2C35)),
-                ),
+            if (_loadingDocName != null) ...[
+              const SizedBox(height: 16),
+              Center(
                 child: Column(
                   children: [
-                    Container(
-                      width: 42,
-                      height: 42,
-                      decoration: BoxDecoration(
-                        color: OneUiColors.blue.withValues(alpha: 0.14),
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(
-                          color: OneUiColors.blue.withValues(alpha: 0.3),
-                        ),
-                      ),
-                      child: const Center(
-                        child: AppIcon(
-                          AppIconId.folder,
-                          size: 20,
-                          color: OneUiColors.blue,
-                        ),
+                    AnimatedBuilder(
+                      animation: _loadPulseAnim,
+                      builder: (_, _) => MinimalPrinterLogo(
+                        size: 56,
+                        progress: 0.25 + 0.65 * _loadPulseAnim.value,
                       ),
                     ),
                     const SizedBox(height: 8),
-                    const Text(
-                      'Tap to select PDF or photo(s)',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w500,
+                    Text(
+                      'Loading ${summarizeFilename(_loadingDocName!, 22)}...',
+                      style: const TextStyle(
+                        fontSize: 12,
                         color: OneUiColors.textSecondary,
                       ),
                     ),
                   ],
                 ),
               ),
-            ),
+              const SizedBox(height: 10),
+            ] else if (_previewPng != null) ...[
+              const SizedBox(height: 12),
+              SizedBox(
+                height: 328,
+                child: GestureDetector(
+                  onTap: _openFullscreenInspect,
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(18),
+                    child: Container(
+                      color: const Color(0xFF0B0B0D),
+                      child: Stack(
+                        children: [
+                          Center(
+                            child: Hero(
+                              tag: 'sheet-preview',
+                              child: RepaintBoundary(
+                                child: AspectRatio(
+                                  aspectRatio:
+                                      1.0 /
+                                      _settings.paper.aspectRatioFor(
+                                        _settings.model,
+                                      ),
+                                  child: Container(
+                                    color: Colors.white,
+                                    padding: const EdgeInsets.all(4),
+                                    child: AnimatedSwitcher(
+                                      duration: const Duration(
+                                        milliseconds: 150,
+                                      ),
+                                      child: Image.memory(
+                                        _previewPng!,
+                                        key: ValueKey(_previewPage),
+                                        fit: BoxFit.contain,
+                                        filterQuality: FilterQuality.medium,
+                                        gaplessPlayback: true,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                          Positioned(
+                            right: 10,
+                            bottom: 10,
+                            child: Material(
+                              color: Colors.black.withValues(alpha: 0.50),
+                              borderRadius: BorderRadius.circular(14),
+                              child: InkWell(
+                                onTap: () {
+                                  HapticFeedback.lightImpact();
+                                  _openFullscreenInspect();
+                                },
+                                borderRadius: BorderRadius.circular(14),
+                                splashColor: OneUiColors.blue.withValues(
+                                  alpha: 0.30,
+                                ),
+                                highlightColor: OneUiColors.blue.withValues(
+                                  alpha: 0.16,
+                                ),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 11,
+                                    vertical: 7,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    borderRadius: BorderRadius.circular(14),
+                                    border: Border.all(
+                                      color: Colors.white.withValues(
+                                        alpha: 0.24,
+                                      ),
+                                      width: 1,
+                                    ),
+                                  ),
+                                  child: const Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      AppIcon(
+                                        AppIconId.zoomIn,
+                                        size: 15,
+                                        color: OneUiColors.textPrimary,
+                                      ),
+                                      SizedBox(width: 6),
+                                      Text(
+                                        'Zoom & Inspect',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w600,
+                                          color: OneUiColors.textPrimary,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              if (doc != null && doc.pageCount > 1) ...[
+                const SizedBox(height: 10),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: OneUiStepper(
+                    leftLabel: '<',
+                    leftIcon: AppIconId.chevronLeft,
+                    leftEnabled: _previewPage > 0,
+                    onLeft: () {
+                      final next = (_previewPage - step).clamp(
+                        0,
+                        doc.pageCount - 1,
+                      );
+                      setState(() => _previewPage = next);
+                      _renderSheet(next);
+                    },
+                    centerText: _pageStepperLabel(doc.pageCount),
+                    centerWidth: step > 1 ? 68 : 54,
+                    rightLabel: '>',
+                    rightIcon: AppIconId.chevronRight,
+                    rightEnabled: sheetEnd < doc.pageCount,
+                    onRight: () {
+                      final next = _previewPage + step;
+                      if (next >= doc.pageCount) return;
+                      setState(() => _previewPage = next);
+                      _renderSheet(next);
+                    },
+                  ),
+                ),
+              ],
+            ] else if (doc == null) ...[
+              const SizedBox(height: 12),
+              GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () => CanonBridge.pickDocument(),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 18,
+                  ),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF111216),
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(color: const Color(0xFF2A2C35)),
+                  ),
+                  child: Column(
+                    children: [
+                      Container(
+                        width: 42,
+                        height: 42,
+                        decoration: BoxDecoration(
+                          color: OneUiColors.blue.withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(
+                            color: OneUiColors.blue.withValues(alpha: 0.3),
+                          ),
+                        ),
+                        child: const Center(
+                          child: AppIcon(
+                            AppIconId.folder,
+                            size: 20,
+                            color: OneUiColors.blue,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      const Text(
+                        'Tap to select PDF or photo(s)',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w500,
+                          color: OneUiColors.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
           ],
-        ],
+        ),
       ),
-    ),
-  );
+    );
   }
 
   void _selectTab(_SettingsTab tab) {
@@ -1205,7 +1257,8 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
               ),
               child: LayoutBuilder(
                 builder: (_, constraints) {
-                  final tabW = constraints.maxWidth / _SettingsTab.values.length;
+                  final tabW =
+                      constraints.maxWidth / _SettingsTab.values.length;
                   return Stack(
                     children: [
                       AnimatedPositioned(
@@ -1220,10 +1273,7 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
                             gradient: const LinearGradient(
                               begin: Alignment.topCenter,
                               end: Alignment.bottomCenter,
-                              colors: [
-                                Color(0xFF4FA3FF),
-                                Color(0xFF2878FF),
-                              ],
+                              colors: [Color(0xFF4FA3FF), Color(0xFF2878FF)],
                             ),
                             borderRadius: BorderRadius.circular(12),
                             border: Border.all(
@@ -1263,7 +1313,10 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
                 switchOutCurve: Curves.easeInCubic,
                 transitionBuilder: (child, anim) {
                   final isIncoming = child.key == ValueKey(_activeTab);
-                  final offset = Offset((isIncoming ? 0.06 : -0.06) * _tabDir, 0);
+                  final offset = Offset(
+                    (isIncoming ? 0.06 : -0.06) * _tabDir,
+                    0,
+                  );
                   return FadeTransition(
                     opacity: anim,
                     child: SlideTransition(
@@ -1344,11 +1397,7 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
               children: [
                 const SectionLabel('Resolution'),
                 const SizedBox(height: 6),
-                OneUiChip(
-                  label: '600 DPI Native',
-                  active: true,
-                  onTap: () {},
-                ),
+                OneUiChip(label: '600 DPI Native', active: true, onTap: () {}),
               ],
             ),
             Column(
@@ -1416,7 +1465,10 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
                 label: 'Manual 2-Sided',
                 active: _settings.manualDuplex,
                 onTap: () => _updateSettings(
-                  _settings.copyWith(manualDuplex: true, duplex: DuplexMode.off),
+                  _settings.copyWith(
+                    manualDuplex: true,
+                    duplex: DuplexMode.off,
+                  ),
                   persist: false,
                   reRender: false,
                 ),
@@ -1472,9 +1524,8 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
         const SizedBox(height: 8),
         DarknessMeter(
           darkness: _settings.darkness,
-          onSelect: (level) => _updateSettings(
-            _settings.copyWith(darkness: level),
-          ),
+          onSelect: (level) =>
+              _updateSettings(_settings.copyWith(darkness: level)),
         ),
         const SizedBox(height: 14),
         const SectionLabel('Scale • Orientation • Margins'),
@@ -1550,8 +1601,10 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
             hintStyle: const TextStyle(color: OneUiColors.textMuted),
             filled: true,
             fillColor: const Color(0xFF0E0E11),
-            contentPadding:
-                const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 12,
+              vertical: 10,
+            ),
             enabledBorder: OutlineInputBorder(
               borderRadius: BorderRadius.circular(14),
               borderSide: BorderSide(
@@ -1564,8 +1617,7 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
             focusedBorder: OutlineInputBorder(
               borderRadius: BorderRadius.circular(14),
               borderSide: BorderSide(
-                color:
-                    _rangeError != null ? OneUiColors.red : OneUiColors.blue,
+                color: _rangeError != null ? OneUiColors.red : OneUiColors.blue,
                 width: 1.4,
               ),
             ),
@@ -1635,10 +1687,8 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
             return OneUiChip(
               label: c.label,
               active: _settings.crop == c,
-              onTap: () => _updateSettings(
-                _settings.copyWith(crop: c),
-                persist: false,
-              ),
+              onTap: () =>
+                  _updateSettings(_settings.copyWith(crop: c), persist: false),
             );
           }).toList(),
         ),
@@ -1658,10 +1708,7 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
           gradient: const LinearGradient(
             begin: Alignment.topCenter,
             end: Alignment.bottomCenter,
-            colors: [
-              Color(0xFF171920),
-              Color(0xFF101116),
-            ],
+            colors: [Color(0xFF171920), Color(0xFF101116)],
           ),
           borderRadius: BorderRadius.circular(22),
           border: Border.all(color: const Color(0xFF2C2E38)),
@@ -1725,8 +1772,8 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
                         _phase == _JobPhase.failed
                             ? OneUiColors.red
                             : (_phase == _JobPhase.done
-                                ? OneUiColors.green
-                                : OneUiColors.blue),
+                                  ? OneUiColors.green
+                                  : OneUiColors.blue),
                       ),
                     ),
                   ),
@@ -1784,11 +1831,13 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
                   icon: (isPrinting || _phase == _JobPhase.failed)
                       ? AppIconId.close
                       : AppIconId.printer,
-                  elevated: canPrint && !isPrinting && _phase != _JobPhase.failed,
+                  elevated:
+                      canPrint && !isPrinting && _phase != _JobPhase.failed,
                   background: (isPrinting || _phase == _JobPhase.failed)
                       ? OneUiColors.red
                       : (canPrint ? OneUiColors.blue : OneUiColors.chipSurface),
-                  foreground: (isPrinting || _phase == _JobPhase.failed || canPrint)
+                  foreground:
+                      (isPrinting || _phase == _JobPhase.failed || canPrint)
                       ? OneUiColors.textPrimary
                       : OneUiColors.textMuted,
                   horizontalPadding: 17,
@@ -1797,7 +1846,9 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
                   onTap: () {
                     if (isPrinting) {
                       CanonBridge.cancelPrint();
-                      setState(() => _statusMessage = 'Cancelling print job...');
+                      setState(
+                        () => _statusMessage = 'Cancelling print job...',
+                      );
                     } else if (_phase == _JobPhase.failed) {
                       setState(() {
                         _phase = _JobPhase.idle;
@@ -1823,5 +1874,4 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
       ),
     );
   }
-
 }

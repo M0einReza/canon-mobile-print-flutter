@@ -87,6 +87,11 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = false
+            // libcanon_core.so is only built for arm64-v8a and armeabi-v7a.
+            // Without these excludes, Gradle still bundles Flutter's x86_64
+            // engine; the app installs on an emulator and then crashes in
+            // System.loadLibrary("canon_core") on first print.
+            excludes += "lib/x86_64/**"
         }
     }
 }

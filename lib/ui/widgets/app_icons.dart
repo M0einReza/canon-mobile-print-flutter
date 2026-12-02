@@ -83,10 +83,7 @@ class _AppIconPainter extends CustomPainter {
             radius: const Radius.circular(1.5),
           )
           ..lineTo(2.25, 7.75)
-          ..arcToPoint(
-            const Offset(4, 6),
-            radius: const Radius.circular(1.75),
-          )
+          ..arcToPoint(const Offset(4, 6), radius: const Radius.circular(1.75))
           ..lineTo(14, 6)
           ..arcToPoint(
             const Offset(15.75, 7.75),
@@ -111,22 +108,38 @@ class _AppIconPainter extends CustomPainter {
 
       case AppIconId.zoomIn:
         canvas.drawCircle(const Offset(8, 8), 5.25, stroke);
-        canvas.drawLine(const Offset(11.85, 11.85), const Offset(15.5, 15.5), stroke);
+        canvas.drawLine(
+          const Offset(11.85, 11.85),
+          const Offset(15.5, 15.5),
+          stroke,
+        );
         canvas.drawLine(const Offset(8, 5.75), const Offset(8, 10.25), stroke);
         canvas.drawLine(const Offset(5.75, 8), const Offset(10.25, 8), stroke);
 
       case AppIconId.folder:
         final p = Path()
           ..moveTo(2.25, 5)
-          ..arcToPoint(const Offset(4, 3.25), radius: const Radius.circular(1.75))
+          ..arcToPoint(
+            const Offset(4, 3.25),
+            radius: const Radius.circular(1.75),
+          )
           ..lineTo(7, 3.25)
           ..lineTo(8.5, 5)
           ..lineTo(14, 5)
-          ..arcToPoint(const Offset(15.75, 6.75), radius: const Radius.circular(1.75))
+          ..arcToPoint(
+            const Offset(15.75, 6.75),
+            radius: const Radius.circular(1.75),
+          )
           ..lineTo(15.75, 13.25)
-          ..arcToPoint(const Offset(14, 15), radius: const Radius.circular(1.75))
+          ..arcToPoint(
+            const Offset(14, 15),
+            radius: const Radius.circular(1.75),
+          )
           ..lineTo(4, 15)
-          ..arcToPoint(const Offset(2.25, 13.25), radius: const Radius.circular(1.75))
+          ..arcToPoint(
+            const Offset(2.25, 13.25),
+            radius: const Radius.circular(1.75),
+          )
           ..close();
         canvas.drawPath(p, stroke);
 
@@ -142,7 +155,11 @@ class _AppIconPainter extends CustomPainter {
           ..strokeJoin = StrokeJoin.round;
         canvas.drawCircle(const Offset(10, 7), 1, usbStroke);
         canvas.drawCircle(const Offset(4, 20), 1, usbStroke);
-        canvas.drawLine(const Offset(4.7, 19.3), const Offset(19, 5), usbStroke);
+        canvas.drawLine(
+          const Offset(4.7, 19.3),
+          const Offset(19, 5),
+          usbStroke,
+        );
         final arrow = Path()
           ..moveTo(21, 3)
           ..lineTo(18, 4)
@@ -183,8 +200,16 @@ class _AppIconPainter extends CustomPainter {
         canvas.drawPath(arrow, stroke);
 
       case AppIconId.close:
-        canvas.drawLine(const Offset(4.25, 4.25), const Offset(13.75, 13.75), stroke);
-        canvas.drawLine(const Offset(13.75, 4.25), const Offset(4.25, 13.75), stroke);
+        canvas.drawLine(
+          const Offset(4.25, 4.25),
+          const Offset(13.75, 13.75),
+          stroke,
+        );
+        canvas.drawLine(
+          const Offset(13.75, 4.25),
+          const Offset(4.25, 13.75),
+          stroke,
+        );
 
       case AppIconId.chevronLeft:
         final p = Path()
@@ -211,22 +236,34 @@ class _AppIconPainter extends CustomPainter {
         final tl = Path()
           ..moveTo(3, 6.5)
           ..lineTo(3, 3.75)
-          ..arcToPoint(const Offset(3.75, 3), radius: const Radius.circular(0.75))
+          ..arcToPoint(
+            const Offset(3.75, 3),
+            radius: const Radius.circular(0.75),
+          )
           ..lineTo(6.5, 3);
         final tr = Path()
           ..moveTo(11.5, 3)
           ..lineTo(14.25, 3)
-          ..arcToPoint(const Offset(15, 3.75), radius: const Radius.circular(0.75))
+          ..arcToPoint(
+            const Offset(15, 3.75),
+            radius: const Radius.circular(0.75),
+          )
           ..lineTo(15, 6.5);
         final br = Path()
           ..moveTo(15, 11.5)
           ..lineTo(15, 14.25)
-          ..arcToPoint(const Offset(14.25, 15), radius: const Radius.circular(0.75))
+          ..arcToPoint(
+            const Offset(14.25, 15),
+            radius: const Radius.circular(0.75),
+          )
           ..lineTo(11.5, 15);
         final bl = Path()
           ..moveTo(6.5, 15)
           ..lineTo(3.75, 15)
-          ..arcToPoint(const Offset(3, 14.25), radius: const Radius.circular(0.75))
+          ..arcToPoint(
+            const Offset(3, 14.25),
+            radius: const Radius.circular(0.75),
+          )
           ..lineTo(3, 11.5);
         canvas.drawPath(tl, stroke);
         canvas.drawPath(tr, stroke);

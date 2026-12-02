@@ -338,11 +338,7 @@ class OneUiStepper extends StatelessWidget {
 }
 
 class DarknessMeter extends StatelessWidget {
-  const DarknessMeter({
-    super.key,
-    required this.darkness,
-    this.onSelect,
-  });
+  const DarknessMeter({super.key, required this.darkness, this.onSelect});
 
   final int darkness;
   final ValueChanged<int>? onSelect;

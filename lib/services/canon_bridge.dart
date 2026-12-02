@@ -25,6 +25,13 @@ class PrintProgressEvent extends CanonBridgeEvent {
   final String message;
 }
 
+/// A non-fatal native failure that was recovered from but is worth surfacing.
+class RecoverableErrorEvent extends CanonBridgeEvent {
+  RecoverableErrorEvent(this.where, this.message);
+  final String where;
+  final String message;
+}
+
 class CanonBridge {
   CanonBridge._();
 
@@ -33,40 +40,76 @@ class CanonBridge {
 
   static Stream<CanonBridgeEvent>? _eventStream;
 
+  /// Most recent USB-state event emitted on the channel.
+  ///
+  /// Native only pushes while a listener is attached, so anything fired before
+  /// the first subscription is otherwise lost. Caching lets a late listener
+  /// replay the current USB state instead of waiting for the next change.
+  static UsbChangedEvent? _lastUsbChanged;
+
+  static CanonBridgeEvent? _parseEvent(Object? raw) {
+    if (raw is! Map) return null;
+    switch (raw['type']) {
+      case 'usbChanged':
+        return UsbChangedEvent();
+      case 'docLoading':
+        return DocumentLoadingEvent((raw['name'] as String?) ?? 'document');
+      case 'docOpened':
+        final err = raw['error'] as String?;
+        if (err != null && err.isNotEmpty) {
+          return DocumentOpenedEvent(error: err);
+        }
+        return DocumentOpenedEvent(
+          doc: LoadedDocumentInfo(
+            name: (raw['name'] as String?) ?? 'document',
+            pageCount: (raw['pageCount'] as num?)?.toInt() ?? 1,
+          ),
+        );
+      case 'printProgress':
+        return PrintProgressEvent(
+          (raw['pct'] as num?)?.toInt() ?? 0,
+          (raw['message'] as String?) ?? '',
+        );
+      case 'recoverableError':
+        return RecoverableErrorEvent(
+          (raw['where'] as String?) ?? 'native',
+          (raw['message'] as String?) ?? 'unknown error',
+        );
+      default:
+        return null;
+    }
+  }
+
   static Stream<CanonBridgeEvent> get events {
-    _eventStream ??= _events
-        .receiveBroadcastStream()
-        .map<CanonBridgeEvent?>((raw) {
-          if (raw is! Map) return null;
-          switch (raw['type']) {
-            case 'usbChanged':
-              return UsbChangedEvent();
-            case 'docLoading':
-              return DocumentLoadingEvent((raw['name'] as String?) ?? 'document');
-            case 'docOpened':
-              final err = raw['error'] as String?;
-              if (err != null && err.isNotEmpty) {
-                return DocumentOpenedEvent(error: err);
-              }
-              return DocumentOpenedEvent(
-                doc: LoadedDocumentInfo(
-                  name: (raw['name'] as String?) ?? 'document',
-                  pageCount: (raw['pageCount'] as num?)?.toInt() ?? 1,
-                ),
-              );
-            case 'printProgress':
-              return PrintProgressEvent(
-                (raw['pct'] as num?)?.toInt() ?? 0,
-                (raw['message'] as String?) ?? '',
-              );
-            default:
-              return null;
-          }
-        })
-        .where((e) => e != null)
-        .cast<CanonBridgeEvent>()
-        .asBroadcastStream();
-    return _eventStream!;
+    final existing = _eventStream;
+    if (existing != null) return existing;
+
+    late final StreamController<CanonBridgeEvent> controller;
+    StreamSubscription<dynamic>? subscription;
+
+    controller = StreamController<CanonBridgeEvent>.broadcast(
+      onListen: () {
+        // Attach to the platform channel only while someone is listening,
+        // then push the cached USB state so a late subscriber still sees a
+        // device that was already connected at app start.
+        final last = _lastUsbChanged;
+        if (last != null) controller.add(last);
+        subscription ??= _events.receiveBroadcastStream().listen((raw) {
+          final event = _parseEvent(raw);
+          if (event == null) return;
+          if (event is UsbChangedEvent) _lastUsbChanged = event;
+          controller.add(event);
+        });
+      },
+      onCancel: () {
+        final current = subscription;
+        subscription = null;
+        current?.cancel();
+      },
+    );
+
+    _eventStream = controller.stream;
+    return controller.stream;
   }
 
   static Future<List<UsbPrinterInfo>> scanPrinters() async {
@@ -79,10 +122,9 @@ class CanonBridge {
   }
 
   static Future<bool> requestPermission(int deviceId) async {
-    final res = await _method.invokeMethod<bool>(
-      'requestPermission',
-      {'deviceId': deviceId},
-    );
+    final res = await _method.invokeMethod<bool>('requestPermission', {
+      'deviceId': deviceId,
+    });
     return res ?? false;
   }
 
@@ -105,7 +147,9 @@ class CanonBridge {
   }
 
   static Future<LoadedDocumentInfo?> takePendingDocument() async {
-    final res = await _method.invokeMethod<Map<Object?, Object?>>('takePendingDocument');
+    final res = await _method.invokeMethod<Map<Object?, Object?>>(
+      'takePendingDocument',
+    );
     if (res == null) return null;
     final err = res['error'] as String?;
     if (err != null && err.isNotEmpty) {
@@ -122,10 +166,10 @@ class CanonBridge {
   }
 
   static Future<String?> validatePageRange(String range, int maxPages) async {
-    return _method.invokeMethod<String>(
-      'validatePageRange',
-      {'range': range, 'maxPages': maxPages},
-    );
+    return _method.invokeMethod<String>('validatePageRange', {
+      'range': range,
+      'maxPages': maxPages,
+    });
   }
 
   static Future<Uint8List?> renderPreviewPng({
@@ -191,6 +235,8 @@ class CanonBridge {
   }
 
   static Future<void> savePrefs(PrintSettings settings) async {
-    await _method.invokeMethod<void>('savePrefs', {'json': settings.toPrefsJson()});
+    await _method.invokeMethod<void>('savePrefs', {
+      'json': settings.toPrefsJson(),
+    });
   }
 }

@@ -134,6 +134,21 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    /**
+     * Push a non-fatal failure to Dart so it reaches the status line instead of
+     * being swallowed. Used where a fallback exists (EXIF, display name) but the
+     * user should still be able to see what went wrong.
+     */
+    private fun emitRecoverableError(where_: String, error: Throwable) {
+        emitEvent(
+            mapOf(
+                "type" to "recoverableError",
+                "where" to where_,
+                "message" to (error.message ?: error.javaClass.simpleName),
+            ),
+        )
+    }
+
     private fun handleMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "scanPrinters" -> ioExecutor.execute {
@@ -419,7 +434,8 @@ class MainActivity : FlutterActivity() {
                     }
                 }
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            emitRecoverableError("resolveDisplayName", e)
         }
         val tail = uri.lastPathSegment?.substringAfterLast('/')
         if (!tail.isNullOrBlank()) return tail
@@ -458,7 +474,8 @@ class MainActivity : FlutterActivity() {
                 ExifInterface.TAG_ORIENTATION,
                 ExifInterface.ORIENTATION_NORMAL,
             )
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            emitRecoverableError("readExifOrientation", e)
             ExifInterface.ORIENTATION_NORMAL
         }
     }

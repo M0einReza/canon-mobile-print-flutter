@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Canon Vendor ID = 0x04A9 (1193) -->
+    <!-- Canon vendor ID = 0x04A9 (1193).
+         Only Canon devices should trigger the USB_DEVICE_ATTACHED prompt.
+         The previous `class="7"` entry matched any USB printer on the bus,
+         which popped the attach dialog for non-Canon hardware. -->
     <usb-device vendor-id="1193" />
-    <!-- Printer Class = 7 -->
-    <usb-device class="7" />
 </resources>

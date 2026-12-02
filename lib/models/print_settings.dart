@@ -40,9 +40,9 @@ enum PaperType {
       m == PrinterModel.mf4120 ? mfAspect : lbpAspect;
 
   static PaperType fromIdx(int idx) => PaperType.values.firstWhere(
-        (p) => p.nativeIdx == idx,
-        orElse: () => PaperType.a4,
-      );
+    (p) => p.nativeIdx == idx,
+    orElse: () => PaperType.a4,
+  );
 }
 
 enum DuplexMode {
@@ -67,9 +67,9 @@ enum ScaleMode {
   ScaleMode next() => ScaleMode.values[(index + 1) % ScaleMode.values.length];
 
   static ScaleMode fromIdx(int idx) => ScaleMode.values.firstWhere(
-        (s) => s.nativeIdx == idx,
-        orElse: () => ScaleMode.fit,
-      );
+    (s) => s.nativeIdx == idx,
+    orElse: () => ScaleMode.fit,
+  );
 }
 
 enum OrientationMode {
@@ -85,9 +85,9 @@ enum OrientationMode {
       OrientationMode.values[(index + 1) % OrientationMode.values.length];
 
   static OrientationMode fromIdx(int idx) => OrientationMode.values.firstWhere(
-        (o) => o.nativeIdx == idx,
-        orElse: () => OrientationMode.auto,
-      );
+    (o) => o.nativeIdx == idx,
+    orElse: () => OrientationMode.auto,
+  );
 }
 
 enum MarginMode {
@@ -99,12 +99,13 @@ enum MarginMode {
   final int nativeIdx;
   final String label;
 
-  MarginMode next() => MarginMode.values[(index + 1) % MarginMode.values.length];
+  MarginMode next() =>
+      MarginMode.values[(index + 1) % MarginMode.values.length];
 
   static MarginMode fromIdx(int idx) => MarginMode.values.firstWhere(
-        (m) => m.nativeIdx == idx,
-        orElse: () => MarginMode.normal,
-      );
+    (m) => m.nativeIdx == idx,
+    orElse: () => MarginMode.normal,
+  );
 }
 
 enum PrintQuality {
@@ -117,9 +118,9 @@ enum PrintQuality {
   final String label;
 
   static PrintQuality fromIdx(int idx) => PrintQuality.values.firstWhere(
-        (q) => q.nativeIdx == idx,
-        orElse: () => PrintQuality.textClean,
-      );
+    (q) => q.nativeIdx == idx,
+    orElse: () => PrintQuality.textClean,
+  );
 }
 
 enum PageOrder {
@@ -144,9 +145,9 @@ enum NUpMode {
   final String label;
 
   static NUpMode fromCount(int count) => NUpMode.values.firstWhere(
-        (n) => n.count == count,
-        orElse: () => NUpMode.one,
-      );
+    (n) => n.count == count,
+    orElse: () => NUpMode.one,
+  );
 }
 
 enum CropPreset {
@@ -200,8 +201,8 @@ class PrintSettings {
 
   DuplexMode get effectiveDuplex =>
       (model == PrinterModel.mf4120 && paper.supportsDuplex && !manualDuplex)
-          ? duplex
-          : DuplexMode.off;
+      ? duplex
+      : DuplexMode.off;
 
   PrintSettings copyWith({
     PrinterModel? model,
@@ -250,16 +251,16 @@ class PrintSettings {
   }
 
   String toPrefsJson() => jsonEncode({
-        'model': model.nativeIdx,
-        'paper': paper.nativeIdx,
-        'quality': quality.nativeIdx,
-        'darkness': darkness,
-        'scale': scale.nativeIdx,
-        'orientation': orientation.nativeIdx,
-        'margins': margins.nativeIdx,
-        'nup': nup.count,
-        'pageOrder': pageOrder.nativeIdx,
-      });
+    'model': model.nativeIdx,
+    'paper': paper.nativeIdx,
+    'quality': quality.nativeIdx,
+    'darkness': darkness,
+    'scale': scale.nativeIdx,
+    'orientation': orientation.nativeIdx,
+    'margins': margins.nativeIdx,
+    'nup': nup.count,
+    'pageOrder': pageOrder.nativeIdx,
+  });
 
   factory PrintSettings.fromPrefsJson(String raw) {
     if (raw.trim().isEmpty) return const PrintSettings();
@@ -271,12 +272,12 @@ class PrintSettings {
         quality: PrintQuality.fromIdx((map['quality'] as num?)?.toInt() ?? 0),
         darkness: ((map['darkness'] as num?)?.toInt() ?? 5).clamp(1, 9),
         scale: ScaleMode.fromIdx((map['scale'] as num?)?.toInt() ?? 0),
-        orientation:
-            OrientationMode.fromIdx((map['orientation'] as num?)?.toInt() ?? 0),
+        orientation: OrientationMode.fromIdx(
+          (map['orientation'] as num?)?.toInt() ?? 0,
+        ),
         margins: MarginMode.fromIdx((map['margins'] as num?)?.toInt() ?? 0),
         nup: NUpMode.fromCount((map['nup'] as num?)?.toInt() ?? 1),
-        pageOrder:
-            PageOrder.fromIdx((map['pageOrder'] as num?)?.toInt() ?? 0),
+        pageOrder: PageOrder.fromIdx((map['pageOrder'] as num?)?.toInt() ?? 0),
       );
     } catch (_) {
       return const PrintSettings();
@@ -314,10 +315,7 @@ class UsbPrinterInfo {
 }
 
 class LoadedDocumentInfo {
-  const LoadedDocumentInfo({
-    required this.name,
-    required this.pageCount,
-  });
+  const LoadedDocumentInfo({required this.name, required this.pageCount});
 
   final String name;
   final int pageCount;

@@ -227,6 +227,7 @@ class _FullscreenInspectPageState extends State<FullscreenInspectPage>
             if (mounted) _setZoomPreset(2.0);
           }
         }
+
         routeAnim.addStatusListener(onStatus);
       }
     });
@@ -316,7 +317,9 @@ class _FullscreenInspectPageState extends State<FullscreenInspectPage>
                   pngBytes: _png,
                   pageKey: _page,
                   heroTag: 'sheet-preview',
-                  aspectRatio: widget.settings.paper.aspectRatioFor(widget.settings.model),
+                  aspectRatio: widget.settings.paper.aspectRatioFor(
+                    widget.settings.model,
+                  ),
                   controller: _ctrl,
                   maxScale: 6.0,
                   doubleTapScale: 2.5,
@@ -343,7 +346,10 @@ class _FullscreenInspectPageState extends State<FullscreenInspectPage>
                       leftIcon: AppIconId.chevronLeft,
                       leftEnabled: _page > 0,
                       onLeft: () async {
-                        final target = (_page - step).clamp(0, widget.totalPages - 1);
+                        final target = (_page - step).clamp(
+                          0,
+                          widget.totalPages - 1,
+                        );
                         final png = await widget.onChangePage(target);
                         if (!mounted || png == null) return;
                         setState(() {

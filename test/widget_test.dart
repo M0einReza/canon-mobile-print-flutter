@@ -12,24 +12,24 @@ void main() {
   setUp(() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(bridgeChannel, (call) async {
-      switch (call.method) {
-        case 'loadPrefs':
-          return '';
-        case 'scanPrinters':
-          return <Object?>[];
-        case 'takePendingDocument':
-          return null;
-        case 'validatePageRange':
-          final range = (call.arguments as Map)['range'] as String? ?? '';
-          final maxPages = (call.arguments as Map)['maxPages'] as int? ?? 1;
-          if (range.trim().toLowerCase() == 'even' && maxPages < 2) {
-            return 'Document has only 1 page (no even pages)';
+          switch (call.method) {
+            case 'loadPrefs':
+              return '';
+            case 'scanPrinters':
+              return <Object?>[];
+            case 'takePendingDocument':
+              return null;
+            case 'validatePageRange':
+              final range = (call.arguments as Map)['range'] as String? ?? '';
+              final maxPages = (call.arguments as Map)['maxPages'] as int? ?? 1;
+              if (range.trim().toLowerCase() == 'even' && maxPages < 2) {
+                return 'Document has only 1 page (no even pages)';
+              }
+              return null;
+            default:
+              return null;
           }
-          return null;
-        default:
-          return null;
-      }
-    });
+        });
   });
 
   tearDown(() {
@@ -87,8 +87,9 @@ void main() {
     expect(s.length <= 22, isTrue);
   });
 
-  testWidgets('Home UI displays One UI cards, N-Up and Odd/Even options',
-      (tester) async {
+  testWidgets('Home UI displays One UI cards, N-Up and Odd/Even options', (
+    tester,
+  ) async {
     await tester.pumpWidget(const CanonMobilePrintApp());
     await tester.pump(const Duration(milliseconds: 900));
 
@@ -107,5 +108,33 @@ void main() {
     await tester.pump();
     expect(find.text('Odd'), findsOneWidget);
     expect(find.text('Even'), findsOneWidget);
+  });
+
+  group('expandPageRange1Based edge cases', () {
+    test('rejects malformed input instead of returning a partial list', () {
+      // Empty range segments, reversed bounds, out-of-range and non-numeric
+      // input must all fail closed (null) rather than silently printing
+      // something the user did not ask for.
+      expect(expandPageRange1Based('3-', 10), isNull);
+      expect(expandPageRange1Based('5-2', 10), isNull);
+      expect(expandPageRange1Based('abc', 10), isNull);
+      expect(expandPageRange1Based('1,,3', 10), isNull);
+      expect(expandPageRange1Based('1,', 10), isNull);
+      expect(expandPageRange1Based('0', 10), isNull);
+      expect(expandPageRange1Based('11', 10), isNull);
+      expect(expandPageRange1Based('1-11', 10), isNull);
+      expect(expandPageRange1Based('1-2-3', 10), isNull);
+    });
+
+    test('tolerates surrounding whitespace and mixed case', () {
+      expect(expandPageRange1Based('  1 - 3 , 5 ', 6), [1, 2, 3, 5]);
+      expect(expandPageRange1Based('ALL', 3), [1, 2, 3]);
+      expect(expandPageRange1Based('Odd', 4), [1, 3]);
+    });
+
+    test('guards against a zero-page document', () {
+      expect(expandPageRange1Based('all', 0), isNull);
+      expect(expandPageRange1Based('1', 0), isNull);
+    });
   });
 }

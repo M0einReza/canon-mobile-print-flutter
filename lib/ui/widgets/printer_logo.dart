@@ -39,8 +39,8 @@ class _MinimalPrinterLogoPainter extends CustomPainter {
     final inv = 1.0 - popT;
     final popScale = popT < 1.0
         ? 0.86 +
-            0.14 * (1.0 - inv * inv * inv) +
-            0.035 * math.sin(popT * math.pi)
+              0.14 * (1.0 - inv * inv * inv) +
+              0.035 * math.sin(popT * math.pi)
         : 1.0;
 
     // Top paper glides slightly down; output sheet smoothly prints downward
@@ -50,8 +50,9 @@ class _MinimalPrinterLogoPainter extends CustomPainter {
 
     final line1T = ((t - 0.34) / 0.24).clamp(0.0, 1.0);
     final line2T = ((t - 0.46) / 0.24).clamp(0.0, 1.0);
-    final ledAlpha =
-        (145.0 + 110.0 * math.sin(t * math.pi * 2.0).abs()).round().clamp(0, 255);
+    final ledAlpha = (145.0 + 110.0 * math.sin(t * math.pi * 2.0).abs())
+        .round()
+        .clamp(0, 255);
 
     const inkWhite = Color(0xFFFAFAFC);
     final blackFill = Paint()..color = const Color(0xFF000000);
