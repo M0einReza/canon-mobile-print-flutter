@@ -321,43 +321,6 @@ class LoadedDocumentInfo {
   final int pageCount;
 }
 
-List<int>? expandPageRange1Based(String range, int maxPages) {
-  if (maxPages < 1) return null;
-  final r = range.trim().toLowerCase();
-  if (r.isEmpty || r == 'all') {
-    return List<int>.generate(maxPages, (i) => i + 1);
-  }
-  if (r == 'odd') {
-    return [for (int i = 1; i <= maxPages; i += 2) i];
-  }
-  if (r == 'even') {
-    if (maxPages < 2) return null;
-    return [for (int i = 2; i <= maxPages; i += 2) i];
-  }
-  final out = <int>[];
-  for (final rawPart in r.split(',')) {
-    final part = rawPart.trim();
-    if (part.isEmpty) return null;
-    if (part.contains('-')) {
-      final bounds = part.split('-');
-      if (bounds.length != 2) return null;
-      final s = int.tryParse(bounds[0].trim());
-      final e = int.tryParse(bounds[1].trim());
-      if (s == null || e == null || s < 1 || e > maxPages || s > e) {
-        return null;
-      }
-      for (int p = s; p <= e; p++) {
-        out.add(p);
-      }
-    } else {
-      final p = int.tryParse(part);
-      if (p == null || p < 1 || p > maxPages) return null;
-      out.add(p);
-    }
-  }
-  return out.isEmpty ? null : out;
-}
-
 String summarizeFilename(String name, int maxChars) {
   final trimmed = name.trim();
   if (maxChars < 8 || trimmed.length <= maxChars) return trimmed;

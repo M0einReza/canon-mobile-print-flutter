@@ -34,6 +34,7 @@ class MainActivity : FlutterActivity() {
 
         // Set to false to undo single-threaded document I/O serialization.
         private const val SERIALIZE_DOC_IO = true
+        private const val MAX_PENDING_EVENTS = 32
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -48,6 +49,7 @@ class MainActivity : FlutterActivity() {
     private val latestPreviewSeq = AtomicLong(0)
 
     private var eventSink: EventChannel.EventSink? = null
+    private val pendingEvents = java.util.ArrayDeque<Map<String, Any?>>()
     private var usbReceiver: BroadcastReceiver? = null
     private var pendingIncomingUris: List<Uri> = emptyList()
 
@@ -80,6 +82,9 @@ class MainActivity : FlutterActivity() {
             .setStreamHandler(object : EventChannel.StreamHandler {
                 override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
                     eventSink = events
+                    while (pendingEvents.isNotEmpty()) {
+                        events.success(pendingEvents.removeFirst())
+                    }
                 }
 
                 override fun onCancel(arguments: Any?) {
@@ -130,7 +135,18 @@ class MainActivity : FlutterActivity() {
 
     private fun emitEvent(payload: Map<String, Any?>) {
         mainHandler.post {
-            eventSink?.success(payload)
+            val sink = eventSink
+            if (sink != null) {
+                sink.success(payload)
+            } else {
+                if (payload["type"] == "usbChanged") {
+                    pendingEvents.removeAll { it["type"] == "usbChanged" }
+                }
+                while (pendingEvents.size >= MAX_PENDING_EVENTS) {
+                    pendingEvents.removeFirst()
+                }
+                pendingEvents.addLast(payload)
+            }
         }
     }
 
@@ -241,6 +257,23 @@ class MainActivity : FlutterActivity() {
                 val res = CanonCore.nativeValidatePageRange(range, maxPages)
                 if (res.startsWith("err\t")) {
                     result.success(res.removePrefix("err\t"))
+                } else {
+                    result.success(null)
+                }
+            }
+
+            "expandPageRange" -> {
+                val range = call.argument<String>("range") ?: ""
+                val maxPages = call.argument<Int>("maxPages") ?: 1
+                val res = CanonCore.nativeValidatePageRange(range, maxPages)
+                if (res.startsWith("ok\t")) {
+                    val csv = res.removePrefix("ok\t")
+                    val pages = if (csv.isBlank()) {
+                        emptyList()
+                    } else {
+                        csv.split(',').mapNotNull { it.toIntOrNull() }
+                    }
+                    result.success(pages)
                 } else {
                     result.success(null)
                 }

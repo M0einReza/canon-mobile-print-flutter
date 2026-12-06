@@ -1,7 +1,7 @@
 name: canon_mobile_print_flutter
 description: "Canon Mobile Print - Direct USB OTG CAPT & UFR II LT Print Studio"
 publish_to: 'none'
-version: 1.0.0+101
+version: 1.0.1+102
 
 environment:
   sdk: ^3.14.0

@@ -3,6 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:canon_mobile_print_flutter/app.dart';
 import 'package:canon_mobile_print_flutter/models/print_settings.dart';
+import 'package:canon_mobile_print_flutter/services/canon_bridge.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -24,6 +25,18 @@ void main() {
               final maxPages = (call.arguments as Map)['maxPages'] as int? ?? 1;
               if (range.trim().toLowerCase() == 'even' && maxPages < 2) {
                 return 'Document has only 1 page (no even pages)';
+              }
+              return null;
+            case 'expandPageRange':
+              final range = (call.arguments as Map)['range'] as String? ?? '';
+              final maxPages = (call.arguments as Map)['maxPages'] as int? ?? 1;
+              if (maxPages < 1) return null;
+              final trimmed = range.trim().toLowerCase();
+              if (trimmed == 'all') {
+                return List<int>.generate(maxPages, (i) => i + 1);
+              }
+              if (trimmed == '1-2, 4' && maxPages >= 4) {
+                return <int>[1, 2, 4];
               }
               return null;
             default:
@@ -70,12 +83,21 @@ void main() {
     final manual = lbp.copyWith(manualDuplex: true);
     expect(manual.manualDuplex, isTrue);
     expect(manual.effectiveDuplex, DuplexMode.off);
-
-    expect(expandPageRange1Based('all', 4), [1, 2, 3, 4]);
-    expect(expandPageRange1Based('1-2, 4', 5), [1, 2, 4]);
-    expect(expandPageRange1Based('odd', 5), [1, 3, 5]);
-    expect(expandPageRange1Based('even', 1), isNull);
   });
+
+  test(
+    'CanonBridge page range calls forward arguments to native bridge',
+    () async {
+      expect(
+        await CanonBridge.validatePageRange('even', 1),
+        'Document has only 1 page (no even pages)',
+      );
+      expect(await CanonBridge.validatePageRange('all', 4), isNull);
+      expect(await CanonBridge.expandPageRange('all', 4), [1, 2, 3, 4]);
+      expect(await CanonBridge.expandPageRange('1-2, 4', 5), [1, 2, 4]);
+      expect(await CanonBridge.expandPageRange('invalid', 5), isNull);
+    },
+  );
 
   test('summarizeFilename preserves extension cleanly', () {
     expect(summarizeFilename('short.pdf', 22), 'short.pdf');
@@ -108,33 +130,5 @@ void main() {
     await tester.pump();
     expect(find.text('Odd'), findsOneWidget);
     expect(find.text('Even'), findsOneWidget);
-  });
-
-  group('expandPageRange1Based edge cases', () {
-    test('rejects malformed input instead of returning a partial list', () {
-      // Empty range segments, reversed bounds, out-of-range and non-numeric
-      // input must all fail closed (null) rather than silently printing
-      // something the user did not ask for.
-      expect(expandPageRange1Based('3-', 10), isNull);
-      expect(expandPageRange1Based('5-2', 10), isNull);
-      expect(expandPageRange1Based('abc', 10), isNull);
-      expect(expandPageRange1Based('1,,3', 10), isNull);
-      expect(expandPageRange1Based('1,', 10), isNull);
-      expect(expandPageRange1Based('0', 10), isNull);
-      expect(expandPageRange1Based('11', 10), isNull);
-      expect(expandPageRange1Based('1-11', 10), isNull);
-      expect(expandPageRange1Based('1-2-3', 10), isNull);
-    });
-
-    test('tolerates surrounding whitespace and mixed case', () {
-      expect(expandPageRange1Based('  1 - 3 , 5 ', 6), [1, 2, 3, 5]);
-      expect(expandPageRange1Based('ALL', 3), [1, 2, 3]);
-      expect(expandPageRange1Based('Odd', 4), [1, 3]);
-    });
-
-    test('guards against a zero-page document', () {
-      expect(expandPageRange1Based('all', 0), isNull);
-      expect(expandPageRange1Based('1', 0), isNull);
-    });
   });
 }

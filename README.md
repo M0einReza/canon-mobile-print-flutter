@@ -37,7 +37,9 @@ Rust (rust_core/)        CAPT + UFR II LT encoders, USB transport, PDF raster
 
 Three layers, one contract: Kotlin owns Android APIs, Rust owns the wire format,
 Dart owns state and presentation. `lib/services/canon_bridge.dart` is the only
-place the Dart side talks to native code.
+place the Dart side talks to native code. Page range parsing/validation is
+single-sourced in Rust, native events are buffered until a Dart listener attaches,
+and JNI entry points guard against Rust panics to return readable error messages.
 
 ## Requirements
 
@@ -95,14 +97,6 @@ flutter test
 dart format --output=none --set-exit-if-changed lib test
 cargo test --manifest-path rust_core/Cargo.toml
 ```
-
-## Known gaps
-
-- Page ranges are validated in Dart (`expandPageRange1Based`) and again natively;
-  keep the two behaviours in sync if either changes.
-- The event channel caches only the last USB-state event. A subscriber attaches
-  during `initState`, so other event types are not replayed.
-- No crash reporting; a native panic surfaces only in `logcat`.
 
 ## License & Acknowledgments
 

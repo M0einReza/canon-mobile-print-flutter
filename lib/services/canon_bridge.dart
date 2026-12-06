@@ -38,13 +38,12 @@ class CanonBridge {
   static const _method = MethodChannel('com.canon.mobileprint.flutter/bridge');
   static const _events = EventChannel('com.canon.mobileprint.flutter/events');
 
+  static const _maxPendingEvents = 32;
   static Stream<CanonBridgeEvent>? _eventStream;
 
-  /// Most recent USB-state event emitted on the channel.
-  ///
-  /// Native only pushes while a listener is attached, so anything fired before
-  /// the first subscription is otherwise lost. Caching lets a late listener
-  /// replay the current USB state instead of waiting for the next change.
+  /// Buffered events emitted while no listener was attached, plus the most recent
+  /// USB-state event so late subscribers still see an already-attached device.
+  static final List<CanonBridgeEvent> _pendingEvents = [];
   static UsbChangedEvent? _lastUsbChanged;
 
   static CanonBridgeEvent? _parseEvent(Object? raw) {
@@ -89,16 +88,34 @@ class CanonBridge {
 
     controller = StreamController<CanonBridgeEvent>.broadcast(
       onListen: () {
-        // Attach to the platform channel only while someone is listening,
-        // then push the cached USB state so a late subscriber still sees a
-        // device that was already connected at app start.
+        // Attach to the platform channel and replay any buffered events (plus
+        // sticky USB state if not already queued) so no early event is dropped.
+        final hadUsbInQueue = _pendingEvents.any((e) => e is UsbChangedEvent);
+        if (_pendingEvents.isNotEmpty) {
+          for (final queued in _pendingEvents) {
+            controller.add(queued);
+          }
+          _pendingEvents.clear();
+        }
         final last = _lastUsbChanged;
-        if (last != null) controller.add(last);
+        if (!hadUsbInQueue && last != null) {
+          controller.add(last);
+        }
         subscription ??= _events.receiveBroadcastStream().listen((raw) {
           final event = _parseEvent(raw);
           if (event == null) return;
           if (event is UsbChangedEvent) _lastUsbChanged = event;
-          controller.add(event);
+          if (controller.hasListener) {
+            controller.add(event);
+          } else {
+            if (event is UsbChangedEvent) {
+              _pendingEvents.removeWhere((e) => e is UsbChangedEvent);
+            }
+            if (_pendingEvents.length >= _maxPendingEvents) {
+              _pendingEvents.removeAt(0);
+            }
+            _pendingEvents.add(event);
+          }
         });
       },
       onCancel: () {
@@ -170,6 +187,15 @@ class CanonBridge {
       'range': range,
       'maxPages': maxPages,
     });
+  }
+
+  static Future<List<int>?> expandPageRange(String range, int maxPages) async {
+    final res = await _method.invokeMethod<List<Object?>>('expandPageRange', {
+      'range': range,
+      'maxPages': maxPages,
+    });
+    if (res == null) return null;
+    return res.whereType<num>().map((n) => n.toInt()).toList();
   }
 
   static Future<Uint8List?> renderPreviewPng({

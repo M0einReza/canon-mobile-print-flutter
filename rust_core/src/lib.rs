@@ -401,11 +401,71 @@ mod jni_bridge {
     use jni::JNIEnv;
     use jni::objects::{JClass, JObject, JString, JValue};
     use jni::sys::{jboolean, jbyteArray, jfloat, jint, jstring};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Once;
+
+    static PANIC_HOOK_INIT: Once = Once::new();
+    static LAST_PANIC_DETAIL: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+    fn last_panic_slot() -> &'static Mutex<Option<String>> {
+        LAST_PANIC_DETAIL.get_or_init(|| Mutex::new(None))
+    }
+
+    fn install_panic_hook() {
+        PANIC_HOOK_INIT.call_once(|| {
+            std::panic::set_hook(Box::new(|info| {
+                let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    String::from("unexpected panic")
+                };
+                let loc = info
+                    .location()
+                    .map(|l| format!(" at {}:{}", l.file(), l.line()))
+                    .unwrap_or_default();
+                let detail = format!("{payload}{loc}").replace(['\n', '\r', '\t'], " ");
+                if let Ok(mut g) = last_panic_slot().lock() {
+                    *g = Some(detail);
+                }
+            }));
+        });
+    }
+
+    fn take_panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+        if let Ok(mut g) = last_panic_slot().lock()
+            && let Some(detail) = g.take()
+        {
+            return detail;
+        }
+        let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            String::from("unexpected native panic")
+        };
+        msg.replace(['\n', '\r', '\t'], " ")
+    }
 
     fn make_jstring(env: &mut JNIEnv, s: &str) -> jstring {
         env.new_string(s)
             .map(|x| x.into_raw())
             .unwrap_or(std::ptr::null_mut())
+    }
+
+    fn catch_jni_jstring<F>(env: &mut JNIEnv, err_prefix: &str, f: F) -> jstring
+    where
+        F: FnOnce(&mut JNIEnv) -> jstring,
+    {
+        match catch_unwind(AssertUnwindSafe(|| f(env))) {
+            Ok(res) => res,
+            Err(payload) => {
+                let msg = take_panic_message(payload);
+                make_jstring(env, &format!("{err_prefix}Native error: {msg}"))
+            }
+        }
     }
 
     fn read_jstring(env: &mut JNIEnv, s: &JString) -> Result<String, String> {
@@ -437,10 +497,13 @@ mod jni_bridge {
         _cls: JClass,
         context: JObject,
     ) {
-        if let (Ok(vm), Ok(ctx_global)) = (env.get_java_vm(), env.new_global_ref(&context)) {
-            android_ctx::set_app_context(vm, ctx_global);
-        }
-        cleanup_document_cache();
+        install_panic_hook();
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if let (Ok(vm), Ok(ctx_global)) = (env.get_java_vm(), env.new_global_ref(&context)) {
+                android_ctx::set_app_context(vm, ctx_global);
+            }
+            cleanup_document_cache();
+        }));
     }
 
     #[unsafe(no_mangle)]
@@ -448,10 +511,12 @@ mod jni_bridge {
         _env: JNIEnv,
         _cls: JClass,
     ) {
-        if let Ok(mut g) = active_doc_slot().lock() {
-            *g = None;
-        }
-        cleanup_document_cache();
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if let Ok(mut g) = active_doc_slot().lock() {
+                *g = None;
+            }
+            cleanup_document_cache();
+        }));
     }
 
     #[unsafe(no_mangle)]
@@ -459,17 +524,19 @@ mod jni_bridge {
         _env: JNIEnv,
         _cls: JClass,
     ) {
-        let prev_path = active_doc_slot()
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take())
-            .and_then(|doc| match &doc.kind {
-                DocumentKind::Pdf { cache_path } => Some(cache_path.clone()),
-                _ => None,
-            });
-        if let Some(p) = prev_path {
-            invalidate_pdf_cache(&p);
-        }
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let prev_path = active_doc_slot()
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+                .and_then(|doc| match &doc.kind {
+                    DocumentKind::Pdf { cache_path } => Some(cache_path.clone()),
+                    _ => None,
+                });
+            if let Some(p) = prev_path {
+                invalidate_pdf_cache(&p);
+            }
+        }));
     }
 
     #[unsafe(no_mangle)]
@@ -477,7 +544,7 @@ mod jni_bridge {
         mut env: JNIEnv,
         _cls: JClass,
     ) -> jstring {
-        match android_usb::scan_printers() {
+        catch_jni_jstring(&mut env, "err\t", |env| match android_usb::scan_printers() {
             Ok(printers) => {
                 let mut out = String::new();
                 for p in printers {
@@ -492,10 +559,10 @@ mod jni_bridge {
                         p.device_id, p.vendor_id, p.product_id, model_idx, perm, clean_name
                     ));
                 }
-                make_jstring(&mut env, &format!("ok\n{out}"))
+                make_jstring(env, &format!("ok\n{out}"))
             }
-            Err(e) => make_jstring(&mut env, &format!("err\t{}", e.replace(['\n', '\r'], " "))),
-        }
+            Err(e) => make_jstring(env, &format!("err\t{}", e.replace(['\n', '\r'], " "))),
+        })
     }
 
     #[unsafe(no_mangle)]
@@ -504,10 +571,13 @@ mod jni_bridge {
         _cls: JClass,
         device_id: jint,
     ) -> jboolean {
-        match android_usb::request_permission(device_id) {
-            Ok(true) => 1,
-            _ => 0,
-        }
+        catch_unwind(AssertUnwindSafe(|| {
+            match android_usb::request_permission(device_id) {
+                Ok(true) => 1,
+                _ => 0,
+            }
+        }))
+        .unwrap_or(0)
     }
 
     fn store_loaded_doc(env: &mut JNIEnv, doc: LoadedDocument) -> jstring {
@@ -526,14 +596,16 @@ mod jni_bridge {
         device_id: jint,
         model_idx: jint,
     ) -> jstring {
-        let usb_model = match model_idx {
-            1 => UsbSupportedModel::Mf4120,
-            _ => UsbSupportedModel::Lbp1120,
-        };
-        match android_usb::check_printer_status(device_id, usb_model) {
-            Ok(status) => make_jstring(&mut env, &format!("ok\t{status}")),
-            Err(e) => make_jstring(&mut env, &format!("err\t{}", e.replace(['\n', '\r'], " "))),
-        }
+        catch_jni_jstring(&mut env, "err\t", |env| {
+            let usb_model = match model_idx {
+                1 => UsbSupportedModel::Mf4120,
+                _ => UsbSupportedModel::Lbp1120,
+            };
+            match android_usb::check_printer_status(device_id, usb_model) {
+                Ok(status) => make_jstring(env, &format!("ok\t{status}")),
+                Err(e) => make_jstring(env, &format!("err\t{}", e.replace(['\n', '\r'], " "))),
+            }
+        })
     }
 
     #[unsafe(no_mangle)]
@@ -544,19 +616,21 @@ mod jni_bridge {
         path: JString,
         exif_orientation: jint,
     ) -> jstring {
-        let Ok(doc_name) = read_jstring(&mut env, &name) else {
-            return make_jstring(&mut env, "err\tInvalid document name");
-        };
-        let Ok(doc_path) = read_jstring(&mut env, &path) else {
-            return make_jstring(&mut env, "err\tInvalid document path");
-        };
-        let path_buf = PathBuf::from(&doc_path);
-        invalidate_pdf_cache(&path_buf);
+        catch_jni_jstring(&mut env, "err\t", |env| {
+            let Ok(doc_name) = read_jstring(env, &name) else {
+                return make_jstring(env, "err\tInvalid document name");
+            };
+            let Ok(doc_path) = read_jstring(env, &path) else {
+                return make_jstring(env, "err\tInvalid document path");
+            };
+            let path_buf = PathBuf::from(&doc_path);
+            invalidate_pdf_cache(&path_buf);
 
-        match load_document_from_path(doc_name, path_buf, exif_orientation) {
-            Ok(doc) => store_loaded_doc(&mut env, doc),
-            Err(e) => make_jstring(&mut env, &format!("err\t{}", e.replace(['\n', '\r'], " "))),
-        }
+            match load_document_from_path(doc_name, path_buf, exif_orientation) {
+                Ok(doc) => store_loaded_doc(env, doc),
+                Err(e) => make_jstring(env, &format!("err\t{}", e.replace(['\n', '\r'], " "))),
+            }
+        })
     }
 
     #[unsafe(no_mangle)]
@@ -567,31 +641,33 @@ mod jni_bridge {
         paths_nl: JString,
         exifs_csv: JString,
     ) -> jstring {
-        let Ok(doc_name) = read_jstring(&mut env, &name) else {
-            return make_jstring(&mut env, "err\tInvalid document name");
-        };
-        let Ok(paths_raw) = read_jstring(&mut env, &paths_nl) else {
-            return make_jstring(&mut env, "err\tInvalid image paths");
-        };
-        let Ok(exifs_raw) = read_jstring(&mut env, &exifs_csv) else {
-            return make_jstring(&mut env, "err\tInvalid EXIF orientations");
-        };
-        let exifs: Vec<i32> = exifs_raw
-            .split(',')
-            .map(|s| s.trim().parse::<i32>().unwrap_or(1))
-            .collect();
-        let items: Vec<(PathBuf, i32)> = paths_raw
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .enumerate()
-            .map(|(i, p)| (PathBuf::from(p), *exifs.get(i).unwrap_or(&1)))
-            .collect();
-        invalidate_pdf_cache(std::path::Path::new(""));
+        catch_jni_jstring(&mut env, "err\t", |env| {
+            let Ok(doc_name) = read_jstring(env, &name) else {
+                return make_jstring(env, "err\tInvalid document name");
+            };
+            let Ok(paths_raw) = read_jstring(env, &paths_nl) else {
+                return make_jstring(env, "err\tInvalid image paths");
+            };
+            let Ok(exifs_raw) = read_jstring(env, &exifs_csv) else {
+                return make_jstring(env, "err\tInvalid EXIF orientations");
+            };
+            let exifs: Vec<i32> = exifs_raw
+                .split(',')
+                .map(|s| s.trim().parse::<i32>().unwrap_or(1))
+                .collect();
+            let items: Vec<(PathBuf, i32)> = paths_raw
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .enumerate()
+                .map(|(i, p)| (PathBuf::from(p), *exifs.get(i).unwrap_or(&1)))
+                .collect();
+            invalidate_pdf_cache(std::path::Path::new(""));
 
-        match load_images_from_paths(doc_name, &items) {
-            Ok(doc) => store_loaded_doc(&mut env, doc),
-            Err(e) => make_jstring(&mut env, &format!("err\t{}", e.replace(['\n', '\r'], " "))),
-        }
+            match load_images_from_paths(doc_name, &items) {
+                Ok(doc) => store_loaded_doc(env, doc),
+                Err(e) => make_jstring(env, &format!("err\t{}", e.replace(['\n', '\r'], " "))),
+            }
+        })
     }
 
     #[unsafe(no_mangle)]
@@ -601,13 +677,22 @@ mod jni_bridge {
         range_str: JString,
         max_pages: jint,
     ) -> jstring {
-        let Ok(r) = read_jstring(&mut env, &range_str) else {
-            return make_jstring(&mut env, "err\tInvalid range string");
-        };
-        match parse_page_range_strict(&r, max_pages.max(0) as usize) {
-            Ok(pages) => make_jstring(&mut env, &format!("ok\t{}", pages.len())),
-            Err(e) => make_jstring(&mut env, &format!("err\t{e}")),
-        }
+        catch_jni_jstring(&mut env, "err\t", |env| {
+            let Ok(r) = read_jstring(env, &range_str) else {
+                return make_jstring(env, "err\tInvalid range string");
+            };
+            match parse_page_range_strict(&r, max_pages.max(0) as usize) {
+                Ok(pages) => {
+                    let csv = pages
+                        .iter()
+                        .map(|p| (p + 1).to_string())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    make_jstring(env, &format!("ok\t{csv}"))
+                }
+                Err(e) => make_jstring(env, &format!("err\t{e}")),
+            }
+        })
     }
 
     #[unsafe(no_mangle)]
@@ -629,45 +714,48 @@ mod jni_bridge {
         crop_b: jfloat,
         use_loaded_doc: jboolean,
     ) -> jbyteArray {
-        let cfg = decode_render_config(
-            model_idx,
-            paper_idx,
-            scale_idx,
-            orient_idx,
-            margin_idx,
-            quality_idx,
-            darkness,
-            nup_count,
-            crop_l,
-            crop_t,
-            crop_r,
-            crop_b,
-        );
+        catch_unwind(AssertUnwindSafe(|| {
+            let cfg = decode_render_config(
+                model_idx,
+                paper_idx,
+                scale_idx,
+                orient_idx,
+                margin_idx,
+                quality_idx,
+                darkness,
+                nup_count,
+                crop_l,
+                crop_t,
+                crop_r,
+                crop_b,
+            );
 
-        let doc_opt = if use_loaded_doc != 0 {
-            active_doc_slot().lock().ok().and_then(|g| g.clone())
-        } else {
-            None
-        };
+            let doc_opt = if use_loaded_doc != 0 {
+                active_doc_slot().lock().ok().and_then(|g| g.clone())
+            } else {
+                None
+            };
 
-        let temp_test;
-        let (doc_ref, sheet) = match doc_opt.as_deref() {
-            Some(d) => (
-                d,
-                sheet_pages_at(d.page_count, sheet_start_page.max(0) as usize, cfg.nup),
-            ),
-            None => {
-                temp_test = build_test_doc(cfg.paper, cfg.model);
-                (&temp_test, vec![0usize])
-            }
-        };
+            let temp_test;
+            let (doc_ref, sheet) = match doc_opt.as_deref() {
+                Some(d) => (
+                    d,
+                    sheet_pages_at(d.page_count, sheet_start_page.max(0) as usize, cfg.nup),
+                ),
+                None => {
+                    temp_test = build_test_doc(cfg.paper, cfg.model);
+                    (&temp_test, vec![0usize])
+                }
+            };
 
-        let Ok(png) = render_sheet_preview_png(doc_ref, &sheet, cfg) else {
-            return std::ptr::null_mut();
-        };
-        env.byte_array_from_slice(&png)
-            .map(|a| a.into_raw())
-            .unwrap_or(std::ptr::null_mut())
+            let Ok(png) = render_sheet_preview_png(doc_ref, &sheet, cfg) else {
+                return std::ptr::null_mut();
+            };
+            env.byte_array_from_slice(&png)
+                .map(|a| a.into_raw())
+                .unwrap_or(std::ptr::null_mut())
+        }))
+        .unwrap_or(std::ptr::null_mut())
     }
 
     #[unsafe(no_mangle)]
@@ -702,108 +790,111 @@ mod jni_bridge {
         use_loaded_doc: jboolean,
         progress_cb: JObject,
     ) -> jstring {
-        let Ok(range) = read_jstring(&mut env, &range_str) else {
-            return make_jstring(&mut env, "err\tInvalid page range");
-        };
-        let cfg = decode_render_config(
-            model_idx,
-            paper_idx,
-            scale_idx,
-            orient_idx,
-            margin_idx,
-            quality_idx,
-            darkness,
-            nup_count,
-            crop_l,
-            crop_t,
-            crop_r,
-            crop_b,
-        );
-        let doc_opt = if use_loaded_doc != 0 {
-            active_doc_slot().lock().ok().and_then(|g| g.clone())
-        } else {
-            None
-        };
-        let doc_pages = doc_opt.as_ref().map(|d| d.page_count).unwrap_or(1);
-        let mut pages = match parse_page_range_strict(&range, doc_pages) {
-            Ok(p) => p,
-            Err(e) => return make_jstring(&mut env, &format!("err\t{e}")),
-        };
-        if page_order_idx == 1 {
-            pages.reverse();
-        }
-        let requested_duplex = match duplex_idx {
-            1 => DuplexMode::LongEdge,
-            2 => DuplexMode::ShortEdge,
-            _ => DuplexMode::Off,
-        };
-        let (eff_duplex, batch_items) = build_nup_print_batches(
-            cfg.model,
-            cfg.paper,
-            requested_duplex,
-            &pages,
-            cfg.nup,
-            copies.max(1) as usize,
-        );
-        let total_sheets = pages.chunks(cfg.nup.count().max(1)).len() * (copies.max(1) as usize);
-        let total_jobs = batch_items.len();
+        catch_jni_jstring(&mut env, "err\t", |env| {
+            let Ok(range) = read_jstring(env, &range_str) else {
+                return make_jstring(env, "err\tInvalid page range");
+            };
+            let cfg = decode_render_config(
+                model_idx,
+                paper_idx,
+                scale_idx,
+                orient_idx,
+                margin_idx,
+                quality_idx,
+                darkness,
+                nup_count,
+                crop_l,
+                crop_t,
+                crop_r,
+                crop_b,
+            );
+            let doc_opt = if use_loaded_doc != 0 {
+                active_doc_slot().lock().ok().and_then(|g| g.clone())
+            } else {
+                None
+            };
+            let doc_pages = doc_opt.as_ref().map(|d| d.page_count).unwrap_or(1);
+            let mut pages = match parse_page_range_strict(&range, doc_pages) {
+                Ok(p) => p,
+                Err(e) => return make_jstring(env, &format!("err\t{e}")),
+            };
+            if page_order_idx == 1 {
+                pages.reverse();
+            }
+            let requested_duplex = match duplex_idx {
+                1 => DuplexMode::LongEdge,
+                2 => DuplexMode::ShortEdge,
+                _ => DuplexMode::Off,
+            };
+            let (_eff_duplex, batch_items) = build_nup_print_batches(
+                cfg.model,
+                cfg.paper,
+                requested_duplex,
+                &pages,
+                cfg.nup,
+                copies.max(1) as usize,
+            );
+            let total_sheets = pages.chunks(cfg.nup.count().max(1)).len() * (copies.max(1) as usize);
+            let total_jobs = batch_items.len();
 
-        APP_CANCEL_FLAG.store(false, Ordering::Relaxed);
-        emit_progress(
-            &mut env,
-            &progress_cb,
-            10,
-            &format!("Rendering {total_sheets} sheet(s)..."),
-        );
+            APP_CANCEL_FLAG.store(false, Ordering::Relaxed);
+            emit_progress(
+                env,
+                &progress_cb,
+                10,
+                &format!("Rendering {total_sheets} sheet(s)..."),
+            );
 
-        let usb_model = match cfg.model {
-            PrinterModel::Lbp1120 => UsbSupportedModel::Lbp1120,
-            PrinterModel::Mf4120 => UsbSupportedModel::Mf4120,
-        };
+            let usb_model = match cfg.model {
+                PrinterModel::Lbp1120 => UsbSupportedModel::Lbp1120,
+                PrinterModel::Mf4120 => UsbSupportedModel::Mf4120,
+            };
 
-        // Hold a raw non-owning Env pointer inside send_pages_streaming closures on this exact thread.
-        let env_ptr = env.get_native_interface();
-        let cb_ref = &progress_cb;
-        let res = android_usb::send_pages_streaming(
-            device_id,
-            usb_model,
-            cfg.paper,
-            total_jobs,
-            &APP_CANCEL_FLAG,
-            &mut |job_idx| {
-                encode_batch_jobs_for_model_cancellable(
-                    cfg.model,
-                    cfg.paper,
-                    batch_items[job_idx].duplex,
-                    doc_opt.as_deref(),
-                    cfg,
-                    &batch_items[job_idx].sheets,
-                    job_idx,
-                    Some(&APP_CANCEL_FLAG),
-                )
-            },
-            &mut |job_idx, sent, total| {
-                if !cb_ref.is_null() {
-                    let mut tmp_env = unsafe { JNIEnv::from_raw(env_ptr) }.ok();
-                    if let Some(ref mut e) = tmp_env {
-                        let job_pct = if total > 0 { (sent * 100) / total } else { 0 };
-                        let overall_pct = (((job_idx * 100) + job_pct) / total_jobs.max(1)).clamp(12, 99);
-                        let msg = format!(
-                            "Sending job {}/{} ({}%)",
-                            job_idx + 1,
-                            total_jobs,
-                            overall_pct
-                        );
-                        emit_progress(e, cb_ref, overall_pct as i32, &msg);
+            // Hold a raw non-owning Env pointer inside send_pages_streaming closures on this exact thread.
+            let env_ptr = env.get_native_interface();
+            let cb_ref = &progress_cb;
+            let res = android_usb::send_pages_streaming(
+                device_id,
+                usb_model,
+                cfg.paper,
+                total_jobs,
+                &APP_CANCEL_FLAG,
+                &mut |job_idx| {
+                    encode_batch_jobs_for_model_cancellable(
+                        cfg.model,
+                        cfg.paper,
+                        batch_items[job_idx].duplex,
+                        doc_opt.as_deref(),
+                        cfg,
+                        &batch_items[job_idx].sheets,
+                        job_idx,
+                        Some(&APP_CANCEL_FLAG),
+                    )
+                },
+                &mut |job_idx, sent, total| {
+                    if !cb_ref.is_null() {
+                        let mut tmp_env = unsafe { JNIEnv::from_raw(env_ptr) }.ok();
+                        if let Some(ref mut e) = tmp_env {
+                            let job_pct = if total > 0 { (sent * 100) / total } else { 0 };
+                            let overall_pct =
+                                (((job_idx * 100) + job_pct) / total_jobs.max(1)).clamp(12, 99);
+                            let msg = format!(
+                                "Sending job {}/{} ({}%)",
+                                job_idx + 1,
+                                total_jobs,
+                                overall_pct
+                            );
+                            emit_progress(e, cb_ref, overall_pct as i32, &msg);
+                        }
                     }
-                }
-            },
-        );
+                },
+            );
 
-        match res {
-            Ok(()) => make_jstring(&mut env, &format!("ok\tPrinted {total_sheets} sheet(s)!")),
-            Err(e) => make_jstring(&mut env, &format!("err\t{e}")),
-        }
+            match res {
+                Ok(()) => make_jstring(env, &format!("ok\tPrinted {total_sheets} sheet(s)!")),
+                Err(e) => make_jstring(env, &format!("err\t{e}")),
+            }
+        })
     }
 
     #[unsafe(no_mangle)]
@@ -830,130 +921,133 @@ mod jni_bridge {
         quality_idx: jint,
         darkness: jint,
     ) -> jstring {
-        let Ok(vm) = env.get_java_vm() else {
-            return make_jstring(&mut env, "Failed to access JavaVM");
-        };
-        let Ok(ctx_global) = env.new_global_ref(&context) else {
-            return make_jstring(&mut env, "Failed to retain service context");
-        };
-        let _service_ctx_guard = android_ctx::enter_service_context(vm, ctx_global);
-        SERVICE_CANCEL_FLAG.store(false, Ordering::Relaxed);
+        install_panic_hook();
+        catch_jni_jstring(&mut env, "", |env| {
+            let Ok(vm) = env.get_java_vm() else {
+                return make_jstring(env, "Failed to access JavaVM");
+            };
+            let Ok(ctx_global) = env.new_global_ref(&context) else {
+                return make_jstring(env, "Failed to retain service context");
+            };
+            let _service_ctx_guard = android_ctx::enter_service_context(vm, ctx_global);
+            SERVICE_CANCEL_FLAG.store(false, Ordering::Relaxed);
 
-        let path_str = match read_jstring(&mut env, &pdf_path) {
-            Ok(s) => s,
-            Err(e) => return make_jstring(&mut env, &e),
-        };
+            let path_str = match read_jstring(env, &pdf_path) {
+                Ok(s) => s,
+                Err(e) => return make_jstring(env, &e),
+            };
 
-        let doc = match load_pdf_from_path(
-            String::from("print_service_job.pdf"),
-            PathBuf::from(&path_str),
-        ) {
-            Ok(d) => d,
-            Err(e) => return make_jstring(&mut env, &format!("PDF load error: {e}")),
-        };
+            let doc = match load_pdf_from_path(
+                String::from("print_service_job.pdf"),
+                PathBuf::from(&path_str),
+            ) {
+                Ok(d) => d,
+                Err(e) => return make_jstring(env, &format!("PDF load error: {e}")),
+            };
 
-        let printers = match android_usb::scan_printers() {
-            Ok(p) => p,
-            Err(e) => return make_jstring(&mut env, &format!("USB scan failed: {e}")),
-        };
-        let target = if device_id >= 0 {
-            printers
-                .iter()
-                .find(|p| p.device_id == device_id)
-                .or_else(|| printers.first())
-        } else {
-            printers.first()
-        };
-        let Some(target) = target else {
-            return make_jstring(
-                &mut env,
-                "No Canon USB printer connected. Please attach via OTG cable.",
+            let printers = match android_usb::scan_printers() {
+                Ok(p) => p,
+                Err(e) => return make_jstring(env, &format!("USB scan failed: {e}")),
+            };
+            let target = if device_id >= 0 {
+                printers
+                    .iter()
+                    .find(|p| p.device_id == device_id)
+                    .or_else(|| printers.first())
+            } else {
+                printers.first()
+            };
+            let Some(target) = target else {
+                return make_jstring(
+                    env,
+                    "No Canon USB printer connected. Please attach via OTG cable.",
+                );
+            };
+            if !target.has_permission {
+                return make_jstring(
+                    env,
+                    "USB permission not granted. Open Canon Mobile Print and grant USB access first.",
+                );
+            };
+
+            let model = match target.model {
+                UsbSupportedModel::Mf4120 => PrinterModel::Mf4120,
+                _ => PrinterModel::Lbp1120,
+            };
+            let paper = decode_paper(paper_id);
+            let requested_duplex = match duplex_mode {
+                1 => DuplexMode::LongEdge,
+                2 => DuplexMode::ShortEdge,
+                _ => DuplexMode::Off,
+            };
+
+            let cfg = RenderConfig {
+                model,
+                paper,
+                scale: match scale_idx {
+                    1 => ScaleMode::FillPage,
+                    2 => ScaleMode::ActualSize,
+                    _ => ScaleMode::FitPage,
+                },
+                orientation: match orient_idx {
+                    1 => OrientationMode::Portrait,
+                    2 => OrientationMode::Landscape,
+                    _ => OrientationMode::Auto,
+                },
+                margins: match margin_idx {
+                    1 => MarginMode::Narrow,
+                    2 => MarginMode::None,
+                    _ => MarginMode::Normal,
+                },
+                quality: match quality_idx {
+                    1 => PrintQuality::Graphics,
+                    2 => PrintQuality::Photo,
+                    _ => PrintQuality::TextClean,
+                },
+                darkness: darkness.clamp(1, 9),
+                nup: NUpMode::One,
+                crop: CropRect::default(),
+            };
+
+            let page_indices: Vec<usize> = (0..doc.page_count).collect();
+            let (_eff_duplex, batches) = build_nup_print_batches(
+                model,
+                paper,
+                requested_duplex,
+                &page_indices,
+                NUpMode::One,
+                copies.max(1) as usize,
             );
-        };
-        if !target.has_permission {
-            return make_jstring(
-                &mut env,
-                "USB permission not granted. Open Canon Mobile Print and grant USB access first.",
+
+            let res = android_usb::send_pages_streaming(
+                target.device_id,
+                target.model,
+                paper,
+                batches.len(),
+                &SERVICE_CANCEL_FLAG,
+                &mut |job_idx| {
+                    let batch = &batches[job_idx];
+                    encode_batch_jobs_for_model_cancellable(
+                        model,
+                        paper,
+                        batch.duplex,
+                        Some(&doc),
+                        cfg,
+                        &batch.sheets,
+                        job_idx,
+                        Some(&SERVICE_CANCEL_FLAG),
+                    )
+                },
+                &mut |_, _, _| {},
             );
-        }
 
-        let model = match target.model {
-            UsbSupportedModel::Mf4120 => PrinterModel::Mf4120,
-            _ => PrinterModel::Lbp1120,
-        };
-        let paper = decode_paper(paper_id);
-        let requested_duplex = match duplex_mode {
-            1 => DuplexMode::LongEdge,
-            2 => DuplexMode::ShortEdge,
-            _ => DuplexMode::Off,
-        };
+            invalidate_pdf_cache(std::path::Path::new(&path_str));
 
-        let cfg = RenderConfig {
-            model,
-            paper,
-            scale: match scale_idx {
-                1 => ScaleMode::FillPage,
-                2 => ScaleMode::ActualSize,
-                _ => ScaleMode::FitPage,
-            },
-            orientation: match orient_idx {
-                1 => OrientationMode::Portrait,
-                2 => OrientationMode::Landscape,
-                _ => OrientationMode::Auto,
-            },
-            margins: match margin_idx {
-                1 => MarginMode::Narrow,
-                2 => MarginMode::None,
-                _ => MarginMode::Normal,
-            },
-            quality: match quality_idx {
-                1 => PrintQuality::Graphics,
-                2 => PrintQuality::Photo,
-                _ => PrintQuality::TextClean,
-            },
-            darkness: darkness.clamp(1, 9),
-            nup: NUpMode::One,
-            crop: CropRect::default(),
-        };
-
-        let page_indices: Vec<usize> = (0..doc.page_count).collect();
-        let (eff_duplex, batches) = build_nup_print_batches(
-            model,
-            paper,
-            requested_duplex,
-            &page_indices,
-            NUpMode::One,
-            copies.max(1) as usize,
-        );
-
-        let res = android_usb::send_pages_streaming(
-            target.device_id,
-            target.model,
-            paper,
-            batches.len(),
-            &SERVICE_CANCEL_FLAG,
-            &mut |job_idx| {
-                let batch = &batches[job_idx];
-                encode_batch_jobs_for_model_cancellable(
-                    model,
-                    paper,
-                    batch.duplex,
-                    Some(&doc),
-                    cfg,
-                    &batch.sheets,
-                    job_idx,
-                    Some(&SERVICE_CANCEL_FLAG),
-                )
-            },
-            &mut |_, _, _| {},
-        );
-
-        invalidate_pdf_cache(std::path::Path::new(&path_str));
-
-        match res {
-            Ok(()) => std::ptr::null_mut(),
-            Err(e) => make_jstring(&mut env, &e),
-        }
+            match res {
+                Ok(()) => std::ptr::null_mut(),
+                Err(e) => make_jstring(env, &e),
+            }
+        })
     }
 }
 
@@ -1102,12 +1196,27 @@ mod tests {
     #[test]
     fn parse_page_range_strict_handles_valid_and_invalid_inputs() {
         assert_eq!(parse_page_range_strict(" 3, 1-2, 2 ", 5), Ok(vec![2, 0, 1]));
+        assert_eq!(
+            parse_page_range_strict("  1 - 3 , 5 ", 6),
+            Ok(vec![0, 1, 2, 4])
+        );
         assert_eq!(parse_page_range_strict("all", 3), Ok(vec![0, 1, 2]));
+        assert_eq!(parse_page_range_strict("ALL", 3), Ok(vec![0, 1, 2]));
         assert_eq!(parse_page_range_strict("ODD", 5), Ok(vec![0, 2, 4]));
+        assert_eq!(parse_page_range_strict("Odd", 4), Ok(vec![0, 2]));
         assert_eq!(parse_page_range_strict("even", 5), Ok(vec![1, 3]));
         assert!(parse_page_range_strict("even", 1).is_err());
         assert!(parse_page_range_strict("0", 3).is_err());
         assert!(parse_page_range_strict("3-2", 3).is_err());
+        assert!(parse_page_range_strict("3-", 10).is_err());
+        assert!(parse_page_range_strict("abc", 10).is_err());
+        assert!(parse_page_range_strict("1,,3", 10).is_err());
+        assert!(parse_page_range_strict("1,", 10).is_err());
+        assert!(parse_page_range_strict("11", 10).is_err());
+        assert!(parse_page_range_strict("1-11", 10).is_err());
+        assert!(parse_page_range_strict("1-2-3", 10).is_err());
+        assert!(parse_page_range_strict("all", 0).is_err());
+        assert!(parse_page_range_strict("1", 0).is_err());
     }
 
     #[test]

@@ -478,7 +478,11 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
     }
 
     if (_settings.manualDuplex) {
-      final allPages = expandPageRange1Based(_settings.pageRange, docPages);
+      final allPages = await CanonBridge.expandPageRange(
+        _settings.pageRange,
+        docPages,
+      );
+      if (!mounted) return;
       if (allPages != null && allPages.isNotEmpty) {
         final ordered = _settings.pageOrder == PageOrder.reverse
             ? allPages.reversed.toList()
