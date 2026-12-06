@@ -18,7 +18,7 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
 
       - name: Install Android SDK 34 & NDK 26.1.10909125
         run: |
@@ -45,6 +45,7 @@ jobs:
 
       - name: Build production APK
         run: |
+          sed -i '/^org\.gradle\.java\.home=/d' android/gradle.properties
           flutter pub get
           flutter build apk --release --flavor production
 
