@@ -11,6 +11,18 @@ The PDF is rasterised on-device (`PdfRenderer`), converted to the printer's
 native page description language in Rust, and pushed over a raw USB bulk
 endpoint. Nothing is sent off the device.
 
+## Features
+
+- **Direct USB-OTG printing** with no PC, CUPS server, or cloud relay.
+- **Android Print Service** (`CanonPrintService`) so any app can print via the system print dialog.
+- **PDF & multi-image support** with page range selection (`all`, `odd`, `even`, `1-3, 5`), reverse order, copies, crop, margins, fit/fill/actual-size scaling, and 1/2/4-up layouts.
+- **Tuned 1-bit rendering**:
+  - 600 DPI clustered-dot 8×8 halftoning for crisp photos and compact CCITT G4 MMR / SCoA compression.
+  - Automatic photo fallback in Text mode when dark/gray photo coverage would otherwise saturate.
+- **Hardware-aware streaming**:
+  - MF4120: 256-line BDL banding with per-band MMR-or-raw fallback, 6 MiB simplex job splitting, and long/short-edge duplex.
+  - LBP-1120: 104-row SCoA banding with 32 KiB packet chunking and FIFO flow control.
+
 ## Architecture
 
 ```
@@ -91,3 +103,9 @@ cargo test --manifest-path rust_core/Cargo.toml
 - The event channel caches only the last USB-state event. A subscriber attaches
   during `initState`, so other event types are not replayed.
 - No crash reporting; a native panic surfaces only in `logcat`.
+
+## License & Acknowledgments
+
+Licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see [LICENSE](LICENSE).
+
+- The Canon LBP-1120 CAPT raster packet encoder in `rust_core/native/capt_lbp1120.c` is adapted from `capt-0.1` by Nicolas Boichat and Rildo Pragana.

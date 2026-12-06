@@ -1045,53 +1045,61 @@ fn quality_threshold(quality: PrintQuality, darkness: i32) -> i32 {
     }
 }
 
-/// Streaming row-by-row 1-bit binarizer / Floyd-Steinberg ditherer without holding a full-page grayscale buffer.
+/// Clustered-dot 8x8 ordered halftone matrix (75 lpi at 600 DPI).
+/// Keeps halftone dots grouped rather than isolated 1-pixel scatter so CCITT G4 MMR
+/// compresses bands compactly and prints crisp tones on laser drums.
+const CLUSTER_8X8: [[u8; 8]; 8] = [
+    [24, 10, 12, 26, 35, 47, 49, 37],
+    [8, 0, 2, 14, 45, 59, 61, 51],
+    [22, 6, 4, 16, 43, 57, 63, 53],
+    [30, 20, 18, 28, 33, 41, 55, 39],
+    [34, 46, 48, 36, 25, 11, 13, 27],
+    [44, 58, 60, 50, 9, 1, 3, 15],
+    [42, 56, 62, 52, 23, 7, 5, 17],
+    [32, 40, 54, 38, 31, 21, 19, 29],
+];
+
+/// If a sheet binarized in `TextClean` mode exceeds this fraction of black pixels,
+/// automatically re-render it with `Graphics` halftoning: a light-gray photo background
+/// below the 210 threshold otherwise turns into a solid black page.
+const TEXT_MODE_PHOTO_BLACK_FRACTION: f64 = 0.30;
+
+/// Streaming row-by-row 1-bit binarizer / clustered-dot halftone screen without holding a full-page grayscale buffer.
 pub struct MonoStripDitherer {
     width: usize,
     height: usize,
     width_bytes: usize,
     threshold: i32,
-    dither: bool,
-    err_curr: Vec<i32>,
-    err_next: Vec<i32>,
+    halftone: bool,
+    darkness: i32,
     out: Vec<u8>,
 }
 
 impl MonoStripDitherer {
     pub fn new(width: usize, height: usize, quality: PrintQuality, darkness: i32) -> Self {
         let width_bytes = (width + 7) / 8;
-        let threshold = quality_threshold(quality, darkness);
-        let dither = !matches!(quality, PrintQuality::TextClean);
-        let (err_curr, err_next) = if dither {
-            (vec![0i32; width + 2], vec![0i32; width + 2])
-        } else {
-            (Vec::new(), Vec::new())
-        };
+        let clamped_darkness = darkness.clamp(1, 9);
+        let threshold = quality_threshold(quality, clamped_darkness);
+        let halftone = !matches!(quality, PrintQuality::TextClean);
         Self {
             width,
             height,
             width_bytes,
             threshold,
-            dither,
-            err_curr,
-            err_next,
+            halftone,
+            darkness: clamped_darkness,
             out: vec![0u8; width_bytes * height],
         }
     }
 
-    pub fn reset_error(&mut self) {
-        if self.dither {
-            self.err_curr.fill(0);
-            self.err_next.fill(0);
-        }
-    }
+    pub fn reset_error(&mut self) {}
 
     pub fn push_gray_row(&mut self, y: usize, row: &[u8]) {
         if y >= self.height {
             return;
         }
         let out_row = y * self.width_bytes;
-        if !self.dither {
+        if !self.halftone {
             let thr = self.threshold;
             for x in 0..self.width {
                 if (row[x] as i32) < thr {
@@ -1101,27 +1109,19 @@ impl MonoStripDitherer {
             return;
         }
 
-        self.err_next.fill(0);
-        let thr = self.threshold;
+        let shift = (self.darkness - 5) * 12;
+        let cluster_row = &CLUSTER_8X8[y & 7];
         for x in 0..self.width {
-            let raw = row[x] as i32;
-            if raw >= 252 && self.err_curr[x + 1].abs() < 16 {
+            let raw = row[x];
+            if raw >= 250 {
                 continue;
             }
-            let old_pixel = raw + self.err_curr[x + 1];
-            let new_pixel = if old_pixel < thr { 0 } else { 255 };
-            if new_pixel == 0 {
+            let p = (raw as i32 - shift).clamp(0, 255);
+            let limit = (cluster_row[x & 7] as i32) * 4 + 2;
+            if p < limit {
                 self.out[out_row + (x >> 3)] |= 1 << (7 - (x & 7));
             }
-            let quant_error = old_pixel - new_pixel;
-            if x + 1 < self.width {
-                self.err_curr[x + 2] += (quant_error * 7) / 16;
-            }
-            self.err_next[x] += (quant_error * 3) / 16;
-            self.err_next[x + 1] += (quant_error * 5) / 16;
-            self.err_next[x + 2] += quant_error / 16;
         }
-        std::mem::swap(&mut self.err_curr, &mut self.err_next);
     }
 
     pub fn into_mono(self) -> Vec<u8> {
@@ -1130,6 +1130,34 @@ impl MonoStripDitherer {
 }
 
 fn render_sheet_mono_into(
+    doc: &LoadedDocument,
+    sheet_pages: &[usize],
+    target_w: usize,
+    target_h: usize,
+    cfg: RenderConfig,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<Vec<u8>, String> {
+    let mono = render_sheet_mono_pass(doc, sheet_pages, target_w, target_h, cfg, cancel_flag)?;
+    if cfg.quality == PrintQuality::TextClean && !sheet_pages.is_empty() && target_w > 0 && target_h > 0 {
+        let black_pixels: u64 = mono.iter().map(|b| b.count_ones() as u64).sum();
+        let total_pixels = (target_w * target_h) as f64;
+        if (black_pixels as f64) / total_pixels > TEXT_MODE_PHOTO_BLACK_FRACTION {
+            let mut fallback_cfg = cfg;
+            fallback_cfg.quality = PrintQuality::Graphics;
+            return render_sheet_mono_pass(
+                doc,
+                sheet_pages,
+                target_w,
+                target_h,
+                fallback_cfg,
+                cancel_flag,
+            );
+        }
+    }
+    Ok(mono)
+}
+
+fn render_sheet_mono_pass(
     doc: &LoadedDocument,
     sheet_pages: &[usize],
     target_w: usize,

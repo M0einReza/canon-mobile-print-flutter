@@ -1,9 +1,13 @@
 package com.canon.mobileprint.flutter
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
+import android.os.Build
 import android.print.PrintAttributes
 import android.print.PrinterCapabilitiesInfo
 import android.print.PrinterId
@@ -22,6 +26,9 @@ class CanonPrintService : PrintService() {
         init {
             System.loadLibrary("canon_core")
         }
+
+        private val MEDIA_EXECUTIVE =
+            PrintAttributes.MediaSize("NA_EXECUTIVE", "Executive", 7250, 10500)
 
         @JvmStatic
         external fun nativePrintPdf(
@@ -60,63 +67,139 @@ class CanonPrintService : PrintService() {
 
     private val executor = Executors.newSingleThreadExecutor()
 
+    private fun printerIdFor(d: UsbDevice): PrinterId {
+        val id = "canon-${d.vendorId.toUInt().toString(16)}-${d.productId.toUInt().toString(16)}-${d.deviceName}"
+        return generatePrinterId(id)
+    }
+
+    private fun buildPrinterInfo(d: UsbDevice): PrinterInfo {
+        val pid = printerIdFor(d)
+        val mf = isMf4120(d)
+        val name = if (mf) {
+            "Canon i-SENSYS MF4120 (UFR II LT)"
+        } else {
+            "Canon Laser Shot LBP-1120 (CAPT)"
+        }
+
+        val caps = PrinterCapabilitiesInfo.Builder(pid)
+            .addMediaSize(PrintAttributes.MediaSize.ISO_A4, true)
+            .addMediaSize(PrintAttributes.MediaSize.NA_LETTER, false)
+            .addMediaSize(PrintAttributes.MediaSize.NA_LEGAL, false)
+            .addMediaSize(MEDIA_EXECUTIVE, false)
+            .addMediaSize(PrintAttributes.MediaSize.ISO_B5, false)
+            .addMediaSize(PrintAttributes.MediaSize.ISO_A5, false)
+            .addMediaSize(PrintAttributes.MediaSize.NA_MONARCH, false)
+            .addResolution(
+                PrintAttributes.Resolution("600dpi", "600 DPI", 600, 600),
+                true,
+            )
+            .setColorModes(
+                PrintAttributes.COLOR_MODE_MONOCHROME,
+                PrintAttributes.COLOR_MODE_MONOCHROME,
+            )
+
+        if (mf) {
+            caps.setDuplexModes(
+                PrintAttributes.DUPLEX_MODE_NONE or
+                    PrintAttributes.DUPLEX_MODE_LONG_EDGE or
+                    PrintAttributes.DUPLEX_MODE_SHORT_EDGE,
+                PrintAttributes.DUPLEX_MODE_NONE,
+            )
+        }
+
+        return PrinterInfo.Builder(pid, name, PrinterInfo.STATUS_IDLE)
+            .setDescription("Connected via USB OTG")
+            .setCapabilities(caps.build())
+            .build()
+    }
+
     override fun onCreatePrinterDiscoverySession(): PrinterDiscoverySession {
         return object : PrinterDiscoverySession() {
-            override fun onStartPrinterDiscovery(priorityList: List<PrinterId>) {
+            private var usbReceiver: BroadcastReceiver? = null
+
+            private fun refreshPrinters(filterIds: Set<PrinterId>? = null) {
+                if (isDestroyed) return
                 val usb = getSystemService(Context.USB_SERVICE) as? UsbManager ?: return
-                val infos = mutableListOf<PrinterInfo>()
+                val connectedById = LinkedHashMap<PrinterId, UsbDevice>()
                 for (d in usb.deviceList.values) {
                     if (!isCanonOrPrinter(d)) continue
-                    val pid = generatePrinterId(d.deviceName)
-                    val mf = isMf4120(d)
-                    val name = if (mf) {
-                        "Canon i-SENSYS MF4120 (UFR II LT)"
-                    } else {
-                        "Canon Laser Shot LBP-1120 (CAPT)"
-                    }
-
-                    val caps = PrinterCapabilitiesInfo.Builder(pid)
-                        .addMediaSize(PrintAttributes.MediaSize.ISO_A4, true)
-                        .addMediaSize(PrintAttributes.MediaSize.NA_LETTER, false)
-                        .addMediaSize(PrintAttributes.MediaSize.NA_LEGAL, false)
-                        .addMediaSize(PrintAttributes.MediaSize.ISO_B5, false)
-                        .addMediaSize(PrintAttributes.MediaSize.ISO_A5, false)
-                        .addMediaSize(PrintAttributes.MediaSize.NA_MONARCH, false)
-                        .addResolution(
-                            PrintAttributes.Resolution("600dpi", "600 DPI", 600, 600),
-                            true,
-                        )
-                        .setColorModes(
-                            PrintAttributes.COLOR_MODE_MONOCHROME,
-                            PrintAttributes.COLOR_MODE_MONOCHROME,
-                        )
-
-                    if (mf) {
-                        caps.setDuplexModes(
-                            PrintAttributes.DUPLEX_MODE_NONE or
-                                PrintAttributes.DUPLEX_MODE_LONG_EDGE or
-                                PrintAttributes.DUPLEX_MODE_SHORT_EDGE,
-                            PrintAttributes.DUPLEX_MODE_NONE,
-                        )
-                    }
-
-                    infos.add(
-                        PrinterInfo.Builder(pid, name, PrinterInfo.STATUS_IDLE)
-                            .setDescription("Connected via USB OTG")
-                            .setCapabilities(caps.build())
-                            .build(),
-                    )
+                    connectedById[printerIdFor(d)] = d
                 }
-                if (infos.isNotEmpty()) {
-                    addPrinters(infos)
+
+                if (filterIds == null) {
+                    val staleIds = printers.map { it.id }.filter { it !in connectedById }
+                    if (staleIds.isNotEmpty()) {
+                        removePrinters(staleIds)
+                    }
+                    val infos = connectedById.values.map(::buildPrinterInfo)
+                    if (infos.isNotEmpty()) {
+                        addPrinters(infos)
+                    }
+                } else {
+                    val missingIds = filterIds.filter { it !in connectedById }
+                    if (missingIds.isNotEmpty()) {
+                        removePrinters(missingIds)
+                    }
+                    val infos = filterIds.mapNotNull { id ->
+                        connectedById[id]?.let(::buildPrinterInfo)
+                    }
+                    if (infos.isNotEmpty()) {
+                        addPrinters(infos)
+                    }
                 }
             }
 
-            override fun onStopPrinterDiscovery() {}
-            override fun onValidatePrinters(printerIds: List<PrinterId>) {}
-            override fun onStartPrinterStateTracking(printerId: PrinterId) {}
+            private fun registerUsbReceiver() {
+                if (usbReceiver != null) return
+                val filter = IntentFilter().apply {
+                    addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+                    addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+                }
+                val receiver = object : BroadcastReceiver() {
+                    override fun onReceive(context: Context?, intent: Intent?) {
+                        refreshPrinters()
+                    }
+                }
+                if (Build.VERSION.SDK_INT >= 33) {
+                    registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+                } else {
+                    @Suppress("UnspecifiedRegisterReceiverFlag")
+                    registerReceiver(receiver, filter)
+                }
+                usbReceiver = receiver
+            }
+
+            private fun unregisterUsbReceiver() {
+                val receiver = usbReceiver ?: return
+                usbReceiver = null
+                try {
+                    unregisterReceiver(receiver)
+                } catch (_: Exception) {
+                }
+            }
+
+            override fun onStartPrinterDiscovery(priorityList: List<PrinterId>) {
+                registerUsbReceiver()
+                refreshPrinters()
+            }
+
+            override fun onStopPrinterDiscovery() {
+                unregisterUsbReceiver()
+            }
+
+            override fun onValidatePrinters(printerIds: List<PrinterId>) {
+                refreshPrinters(printerIds.toSet())
+            }
+
+            override fun onStartPrinterStateTracking(printerId: PrinterId) {
+                refreshPrinters(setOf(printerId))
+            }
+
             override fun onStopPrinterStateTracking(printerId: PrinterId) {}
-            override fun onDestroy() {}
+
+            override fun onDestroy() {
+                unregisterUsbReceiver()
+            }
         }
     }
 
@@ -130,7 +213,7 @@ class CanonPrintService : PrintService() {
         val usb = getSystemService(Context.USB_SERVICE) as? UsbManager ?: return -1
         for (d in usb.deviceList.values) {
             if (!isCanonOrPrinter(d)) continue
-            if (generatePrinterId(d.deviceName) == targetId) {
+            if (printerIdFor(d) == targetId) {
                 return d.deviceId
             }
         }
@@ -151,6 +234,7 @@ class CanonPrintService : PrintService() {
         val paperId = when (attrs.mediaSize?.id) {
             PrintAttributes.MediaSize.NA_LETTER.id -> 1
             PrintAttributes.MediaSize.NA_LEGAL.id -> 2
+            MEDIA_EXECUTIVE.id -> 3
             PrintAttributes.MediaSize.ISO_B5.id, PrintAttributes.MediaSize.JIS_B5.id -> 4
             PrintAttributes.MediaSize.ISO_A5.id -> 5
             PrintAttributes.MediaSize.NA_MONARCH.id -> 6
@@ -164,6 +248,13 @@ class CanonPrintService : PrintService() {
         }
         val copies = printJob.info.copies.coerceAtLeast(1)
         val selectedDeviceId = resolveSelectedDeviceId(printJob.info.printerId)
+        if (selectedDeviceId < 0) {
+            // Never fall back to another device: the user picked this job
+            // from the printer list, and printing it elsewhere would be a
+            // silent data leak.
+            printJob.fail("Selected USB printer is no longer available")
+            return
+        }
 
         executor.submit {
             if (printJob.isCancelled) {

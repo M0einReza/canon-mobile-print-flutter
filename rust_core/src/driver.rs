@@ -146,6 +146,42 @@ unsafe extern "C" {
         out_size: *mut size_t,
     ) -> *mut u8;
 
+    fn ufrii_encode_mmr_page(
+        bitmap: *const u8,
+        width_bytes: c_int,
+        height_lines: c_int,
+        out_len: *mut c_int,
+    ) -> *mut u8;
+
+    fn ufrii_encode_page_bands(
+        bitmap: *const u8,
+        width_bytes: c_int,
+        height_lines: c_int,
+        out_size: *mut size_t,
+    ) -> *mut u8;
+
+    fn ufrii_build_job_from_page_streams(
+        page_streams: *const *const u8,
+        page_lens: *const size_t,
+        num_pages: c_int,
+        width_bytes: c_int,
+        height_lines: c_int,
+        paper_type: c_int,
+        duplex_mode: c_int,
+        out_size: *mut size_t,
+    ) -> *mut u8;
+
+    fn ufrii_build_job_from_mmr(
+        mmr_pages: *const *const u8,
+        mmr_lens: *const c_int,
+        num_pages: c_int,
+        width_bytes: c_int,
+        height_lines: c_int,
+        paper_type: c_int,
+        duplex_mode: c_int,
+        out_size: *mut size_t,
+    ) -> *mut u8;
+
     fn ufrii_encode_job_mf4120(
         page_bitmaps: *const *const u8,
         num_pages: c_int,
@@ -155,6 +191,19 @@ unsafe extern "C" {
         duplex_mode: c_int,
         out_size: *mut size_t,
     ) -> *mut u8;
+}
+
+unsafe fn take_c_buffer(ptr: *mut u8, len: usize) -> Option<Vec<u8>> {
+    if ptr.is_null() || len == 0 {
+        return None;
+    }
+    let vec = unsafe {
+        let s = slice::from_raw_parts(ptr, len);
+        let v = s.to_vec();
+        libc::free(ptr as *mut c_void);
+        v
+    };
+    Some(vec)
 }
 
 fn expected_bitmap_bytes(width_bytes: usize, height_lines: usize) -> Option<usize> {
@@ -191,16 +240,126 @@ pub fn encode_capt_page(
             &mut out_size,
         )
     };
-    if ptr.is_null() || out_size == 0 {
+    unsafe { take_c_buffer(ptr, out_size) }
+}
+
+/// Encodes a single 1-bit monochrome page into CCITT G4 MMR bytes for Canon MF4120.
+pub fn encode_mmr_page(
+    mono_bitmap: &[u8],
+    width_bytes: usize,
+    height_lines: usize,
+) -> Option<Vec<u8>> {
+    let expected = expected_bitmap_bytes(width_bytes, height_lines)?;
+    if mono_bitmap.len() < expected {
         return None;
     }
-    let vec = unsafe {
-        let s = slice::from_raw_parts(ptr, out_size);
-        let v = s.to_vec();
-        libc::free(ptr as *mut c_void);
-        v
+    let mut out_len: c_int = 0;
+    let ptr = unsafe {
+        ufrii_encode_mmr_page(
+            mono_bitmap.as_ptr(),
+            width_bytes as c_int,
+            height_lines as c_int,
+            &mut out_len,
+        )
     };
-    Some(vec)
+    if out_len <= 0 {
+        if !ptr.is_null() {
+            unsafe { libc::free(ptr as *mut c_void) };
+        }
+        return None;
+    }
+    unsafe { take_c_buffer(ptr, out_len as usize) }
+}
+
+/// Encodes a single 1-bit monochrome page into 256-line BDL band packets
+/// (MMR with raw uncompressed fallback per band, skipping all-white bands).
+pub fn encode_ufrii_page_bands(
+    mono_bitmap: &[u8],
+    width_bytes: usize,
+    height_lines: usize,
+) -> Option<Vec<u8>> {
+    let expected = expected_bitmap_bytes(width_bytes, height_lines)?;
+    if mono_bitmap.len() < expected {
+        return None;
+    }
+    let mut out_size: size_t = 0;
+    let ptr = unsafe {
+        ufrii_encode_page_bands(
+            mono_bitmap.as_ptr(),
+            width_bytes as c_int,
+            height_lines as c_int,
+            &mut out_size,
+        )
+    };
+    unsafe { take_c_buffer(ptr, out_size) }
+}
+
+/// Assembles a UFR II LT CPCA job stream for Canon MF4120 from pre-encoded per-page BDL band streams.
+pub fn build_ufrii_job_from_page_streams(
+    page_streams: &[&[u8]],
+    width_bytes: usize,
+    height_lines: usize,
+    paper_type: PaperType,
+    duplex_mode: DuplexMode,
+) -> Option<Vec<u8>> {
+    let _ = expected_bitmap_bytes(width_bytes, height_lines)?;
+    if page_streams.is_empty()
+        || page_streams.len() > c_int::MAX as usize
+        || page_streams.iter().any(|p| p.is_empty())
+    {
+        return None;
+    }
+    let ptrs: Vec<*const u8> = page_streams.iter().map(|p| p.as_ptr()).collect();
+    let lens: Vec<size_t> = page_streams.iter().map(|p| p.len() as size_t).collect();
+    let mut out_size: size_t = 0;
+    let ptr = unsafe {
+        ufrii_build_job_from_page_streams(
+            ptrs.as_ptr(),
+            lens.as_ptr(),
+            ptrs.len() as c_int,
+            width_bytes as c_int,
+            height_lines as c_int,
+            paper_type as c_int,
+            duplex_mode as c_int,
+            &mut out_size,
+        )
+    };
+    unsafe { take_c_buffer(ptr, out_size) }
+}
+
+/// Assembles a UFR II LT CPCA job stream for Canon MF4120 from pre-encoded MMR page buffers.
+pub fn build_ufrii_job_from_mmr(
+    mmr_pages: &[&[u8]],
+    width_bytes: usize,
+    height_lines: usize,
+    paper_type: PaperType,
+    duplex_mode: DuplexMode,
+) -> Option<Vec<u8>> {
+    let _ = expected_bitmap_bytes(width_bytes, height_lines)?;
+    if mmr_pages.is_empty()
+        || mmr_pages.len() > c_int::MAX as usize
+        || mmr_pages
+            .iter()
+            .any(|p| p.is_empty() || p.len() > c_int::MAX as usize)
+    {
+        return None;
+    }
+    let ptrs: Vec<*const u8> = mmr_pages.iter().map(|p| p.as_ptr()).collect();
+    let lens: Vec<c_int> = mmr_pages.iter().map(|p| p.len() as c_int).collect();
+    let mut out_size: size_t = 0;
+    let ptr = unsafe {
+        ufrii_build_job_from_mmr(
+            ptrs.as_ptr(),
+            lens.as_ptr(),
+            ptrs.len() as c_int,
+            width_bytes as c_int,
+            height_lines as c_int,
+            paper_type as c_int,
+            duplex_mode as c_int,
+            &mut out_size,
+        )
+    };
+    unsafe { take_c_buffer(ptr, out_size) }
 }
 
 /// Encodes a multi-page job for Canon MF4120 (UFR II LT) with duplex support.
@@ -231,16 +390,7 @@ pub fn encode_ufrii_job(
             &mut out_size,
         )
     };
-    if ptr.is_null() || out_size == 0 {
-        return None;
-    }
-    let vec = unsafe {
-        let s = slice::from_raw_parts(ptr, out_size);
-        let v = s.to_vec();
-        libc::free(ptr as *mut c_void);
-        v
-    };
-    Some(vec)
+    unsafe { take_c_buffer(ptr, out_size) }
 }
 
 /// Strictly parses a page range string (e.g. "1-3, 5" or "all") into 0-based page indices.

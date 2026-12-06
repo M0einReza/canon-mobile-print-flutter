@@ -723,7 +723,7 @@ mod android_impl {
             if cancel_flag.load(Ordering::Relaxed) {
                 return Err("Print job cancelled".to_string());
             }
-            let chunk_len = (total - offset).min(4096);
+            let chunk_len = (total - offset).min(16384);
             let slice = &data[offset..offset + chunk_len];
             let mut transferred = -1i32;
             let mut fast_fails = 0usize;
@@ -755,8 +755,51 @@ mod android_impl {
             }
             offset += transferred as usize;
             on_progress(offset, total);
-            thread::sleep(Duration::from_millis(2));
         }
+        Ok(())
+    }
+
+    fn wait_after_mf4120_job(
+        env: &mut JNIEnv,
+        conn: &JObject,
+        eps: &UsbEndpoints,
+        cancel_flag: &AtomicBool,
+    ) -> Result<(), String> {
+        if let Some(ref in_ep) = eps.in_ep {
+            for _ in 0..20 {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return Err("Print job cancelled".to_string());
+                }
+                match bulk_transfer_read_timed(env, conn, in_ep, 512, 50) {
+                    Ok((chunk, _)) => {
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
+                        eprintln!(
+                            "MF4120 IN status ({} bytes): {}",
+                            chunk.len(),
+                            hex.join(" ")
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("MF4120 IN drain error: {e}");
+                        break;
+                    }
+                }
+            }
+        }
+        for _ in 0..4 {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err("Print job cancelled".to_string());
+            }
+            check_usb_port_status(env, conn, eps.iface_id)?;
+            thread::sleep(Duration::from_millis(250));
+        }
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err("Print job cancelled".to_string());
+        }
+        check_usb_port_status(env, conn, eps.iface_id)?;
         Ok(())
     }
 
@@ -1010,7 +1053,7 @@ mod android_impl {
         paper: PaperType,
         total_pages: usize,
         cancel_flag: &AtomicBool,
-        page_provider: &mut dyn FnMut(usize) -> Option<Vec<u8>>,
+        page_provider: &mut dyn FnMut(usize) -> Option<Vec<Vec<u8>>>,
         on_progress: &mut dyn FnMut(usize, usize, usize),
     ) -> Result<(), String> {
         if total_pages == 0 {
@@ -1062,9 +1105,11 @@ mod android_impl {
                         write_capt_cmd(env, conn, eps, 0xa1, 0xa0, &[], 2, cancel_flag)?;
                     check_capt_paper_status(&page_status)?;
 
-                    let page_raster = page_provider(idx).ok_or_else(|| {
-                        format!("Failed to generate raster data for page {}", idx + 1)
-                    })?;
+                    let page_raster = page_provider(idx)
+                        .and_then(|jobs| jobs.into_iter().next())
+                        .ok_or_else(|| {
+                            format!("Failed to generate raster data for page {}", idx + 1)
+                        })?;
 
                     stream_capt_raster(env, conn, eps, &page_raster, cancel_flag, &mut |sent, total| {
                         on_progress(idx, sent, total);
@@ -1129,27 +1174,37 @@ mod android_impl {
                         return Err("Print job cancelled".to_string());
                     }
                     check_usb_port_status(env, conn, eps.iface_id)?;
-                    let page_data = page_provider(idx).ok_or_else(|| {
+                    let jobs = page_provider(idx).ok_or_else(|| {
                         format!("Failed to generate page data for page {}", idx + 1)
                     })?;
-                    send_ufrii_job_bytes(
-                        env,
-                        conn,
-                        eps,
-                        &page_data,
-                        cancel_flag,
-                        &mut |sent, total| {
-                            on_progress(idx, sent, total);
-                        },
-                    )?;
-                    if idx < total_pages - 1 {
-                        // Canon MF4120 prints at 20 ppm (~3s/page); let internal buffer drain between jobs.
-                        for _ in 0..15 {
-                            if cancel_flag.load(Ordering::Relaxed) {
-                                return Err("Print job cancelled".to_string());
-                            }
-                            thread::sleep(Duration::from_millis(200));
+                    if jobs.is_empty() {
+                        return Err(format!(
+                            "Failed to generate page data for page {}",
+                            idx + 1
+                        ));
+                    }
+                    let batch_total_bytes: usize = jobs.iter().map(|j| j.len()).sum();
+                    let mut batch_sent_base = 0usize;
+                    for (sub_idx, job_data) in jobs.into_iter().enumerate() {
+                        if cancel_flag.load(Ordering::Relaxed) {
+                            return Err("Print job cancelled".to_string());
                         }
+                        if sub_idx > 0 {
+                            check_usb_port_status(env, conn, eps.iface_id)?;
+                        }
+                        let job_len = job_data.len();
+                        send_ufrii_job_bytes(
+                            env,
+                            conn,
+                            eps,
+                            &job_data,
+                            cancel_flag,
+                            &mut |sent, _total| {
+                                on_progress(idx, batch_sent_base + sent, batch_total_bytes);
+                            },
+                        )?;
+                        batch_sent_base += job_len;
+                        wait_after_mf4120_job(env, conn, eps, cancel_flag)?;
                     }
                 }
             }
@@ -1183,7 +1238,7 @@ pub fn send_pages_streaming(
     _paper: PaperType,
     _total_pages: usize,
     _cancel_flag: &std::sync::atomic::AtomicBool,
-    _page_provider: &mut dyn FnMut(usize) -> Option<Vec<u8>>,
+    _page_provider: &mut dyn FnMut(usize) -> Option<Vec<Vec<u8>>>,
     _on_progress: &mut dyn FnMut(usize, usize, usize),
 ) -> Result<(), String> {
     Err("USB OTG printing is only available on Android devices".to_string())

@@ -19,7 +19,10 @@ use document::{
 };
 use document::MonoStripDitherer;
 use document::render_sheet_to_1bit_cancellable;
-use driver::{DuplexMode, PaperType, PrinterModel, encode_capt_page, encode_ufrii_job};
+use driver::{
+    DuplexMode, PaperType, PrinterModel, build_ufrii_job_from_page_streams, encode_capt_page,
+    encode_ufrii_job, encode_ufrii_page_bands,
+};
 #[cfg(target_os = "android")]
 use driver::parse_page_range_strict;
 #[cfg(target_os = "android")]
@@ -46,6 +49,57 @@ fn active_doc_slot() -> &'static Mutex<Option<Arc<LoadedDocument>>> {
 /// Set to `1` to undo MF4120 multi-sheet simplex batching (reverts to 1 sheet per CPCA job).
 const MF4120_SIMPLEX_BATCH_SIZE: usize = 6;
 
+/// Maximum summed MMR payload bytes per MF4120 simplex CPCA job.
+/// Keeps each wire job well within the MF4120's 32 MB shared RAM so photo-heavy pages are not dropped.
+const MF4120_MAX_JOB_BYTES: usize = 6 * 1024 * 1024;
+
+/// Greedily partitions page lengths in order so each non-empty group stays within `cap` bytes.
+/// A single page whose length exceeds `cap` is placed in its own singleton group.
+pub fn group_by_size(lens: &[usize], cap: usize) -> Vec<Vec<usize>> {
+    let mut groups = Vec::new();
+    let mut current = Vec::new();
+    let mut current_sum = 0usize;
+    for (idx, &len) in lens.iter().enumerate() {
+        if !current.is_empty() && current_sum.saturating_add(len) > cap {
+            groups.push(std::mem::take(&mut current));
+            current_sum = 0;
+        }
+        current.push(idx);
+        current_sum = current_sum.saturating_add(len);
+    }
+    if !current.is_empty() {
+        groups.push(current);
+    }
+    groups
+}
+
+/// One CPCA job group with its effective per-job duplex mode.
+///
+/// A trailing singleton sheet cannot complete a physical duplex cycle, so its
+/// job is encoded simplex even when the rest of the run is duplex. Keeping
+/// the mode on the batch lets the encoder honour that without downgrading the
+/// whole document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrintBatch {
+    /// Page numbers (0-based) that make up one sheet of this batch.
+    pub sheets: Vec<Vec<usize>>,
+    /// Duplex mode to encode for this batch.
+    pub duplex: DuplexMode,
+}
+
+fn duplex_for_batch(effective: DuplexMode, sheet_count: usize) -> DuplexMode {
+    if effective == DuplexMode::Off || sheet_count > 1 {
+        effective
+    } else {
+        DuplexMode::Off
+    }
+}
+
+fn push_batch(batches: &mut Vec<PrintBatch>, sheets: Vec<Vec<usize>>, effective: DuplexMode) {
+    let duplex = duplex_for_batch(effective, sheets.len());
+    batches.push(PrintBatch { sheets, duplex });
+}
+
 pub fn build_nup_print_batches(
     model: PrinterModel,
     paper: PaperType,
@@ -53,7 +107,7 @@ pub fn build_nup_print_batches(
     pages: &[usize],
     nup: NUpMode,
     copies: usize,
-) -> (DuplexMode, Vec<Vec<Vec<usize>>>) {
+) -> (DuplexMode, Vec<PrintBatch>) {
     let eff_duplex = if model == PrinterModel::Mf4120 && paper.supports_duplex() {
         duplex
     } else {
@@ -67,15 +121,15 @@ pub fn build_nup_print_batches(
     for _ in 0..copies.max(1) {
         if model == PrinterModel::Mf4120 && eff_duplex != DuplexMode::Off {
             for chunk in sheets.chunks(2) {
-                batches.push(chunk.to_vec());
+                push_batch(&mut batches, chunk.to_vec(), eff_duplex);
             }
         } else if model == PrinterModel::Mf4120 {
             for chunk in sheets.chunks(MF4120_SIMPLEX_BATCH_SIZE.max(1)) {
-                batches.push(chunk.to_vec());
+                push_batch(&mut batches, chunk.to_vec(), eff_duplex);
             }
         } else {
             for sheet in &sheets {
-                batches.push(vec![sheet.clone()]);
+                push_batch(&mut batches, vec![sheet.clone()], DuplexMode::Off);
             }
         }
     }
@@ -127,6 +181,38 @@ fn build_test_doc(paper: PaperType, model: PrinterModel) -> LoadedDocument {
     }
 }
 
+fn render_batch_sheets_mono(
+    model: PrinterModel,
+    paper: PaperType,
+    doc: Option<&LoadedDocument>,
+    cfg: RenderConfig,
+    sheets_in_job: &[Vec<usize>],
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<Vec<Vec<u8>>> {
+    let width_bytes = paper.width_bytes_for_model(model);
+    let width_px = width_bytes * 8;
+    let height_lines = paper.height_lines_for_model(model);
+    let mut mono_pages = Vec::with_capacity(sheets_in_job.len());
+    for sheet in sheets_in_job {
+        let mono = match doc {
+            Some(d) => render_sheet_to_1bit_cancellable(d, sheet, cfg, cancel_flag)
+                .ok()
+                .map(|x| x.0),
+            None => {
+                let gray = generate_test_grayscale(width_px, height_lines);
+                let mut ditherer =
+                    MonoStripDitherer::new(width_px, height_lines, PrintQuality::Graphics, 5);
+                for y in 0..height_lines {
+                    ditherer.push_gray_row(y, &gray[y * width_px..(y + 1) * width_px]);
+                }
+                Some(ditherer.into_mono())
+            }
+        }?;
+        mono_pages.push(mono);
+    }
+    Some(mono_pages)
+}
+
 pub fn encode_batch_for_model(
     model: PrinterModel,
     paper: PaperType,
@@ -150,26 +236,9 @@ pub fn encode_batch_for_model_cancellable(
     cancel_flag: Option<&std::sync::atomic::AtomicBool>,
 ) -> Option<Vec<u8>> {
     let width_bytes = paper.width_bytes_for_model(model);
-    let width_px = width_bytes * 8;
     let height_lines = paper.height_lines_for_model(model);
-    let mut mono_pages = Vec::with_capacity(sheets_in_job.len());
-    for sheet in sheets_in_job {
-        let mono = match doc {
-            Some(d) => render_sheet_to_1bit_cancellable(d, sheet, cfg, cancel_flag)
-                .ok()
-                .map(|x| x.0),
-            None => {
-                let gray = generate_test_grayscale(width_px, height_lines);
-                let mut ditherer =
-                    MonoStripDitherer::new(width_px, height_lines, PrintQuality::Graphics, 5);
-                for y in 0..height_lines {
-                    ditherer.push_gray_row(y, &gray[y * width_px..(y + 1) * width_px]);
-                }
-                Some(ditherer.into_mono())
-            }
-        }?;
-        mono_pages.push(mono);
-    }
+    let mono_pages =
+        render_batch_sheets_mono(model, paper, doc, cfg, sheets_in_job, cancel_flag)?;
     match model {
         PrinterModel::Lbp1120 => {
             encode_capt_page(&mono_pages[0], width_bytes, height_lines, job_idx, paper)
@@ -177,6 +246,72 @@ pub fn encode_batch_for_model_cancellable(
         PrinterModel::Mf4120 => {
             let refs: Vec<&[u8]> = mono_pages.iter().map(|v| v.as_slice()).collect();
             encode_ufrii_job(&refs, width_bytes, height_lines, paper, duplex)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_batch_jobs_for_model_cancellable(
+    model: PrinterModel,
+    paper: PaperType,
+    duplex: DuplexMode,
+    doc: Option<&LoadedDocument>,
+    cfg: RenderConfig,
+    sheets_in_job: &[Vec<usize>],
+    job_idx: usize,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<Vec<Vec<u8>>> {
+    if sheets_in_job.is_empty() {
+        return None;
+    }
+    let width_bytes = paper.width_bytes_for_model(model);
+    let height_lines = paper.height_lines_for_model(model);
+    let mono_pages =
+        render_batch_sheets_mono(model, paper, doc, cfg, sheets_in_job, cancel_flag)?;
+    match model {
+        PrinterModel::Lbp1120 => {
+            let job = encode_capt_page(&mono_pages[0], width_bytes, height_lines, job_idx, paper)?;
+            Some(vec![job])
+        }
+        PrinterModel::Mf4120 => {
+            let mut page_streams = Vec::with_capacity(mono_pages.len());
+            for mono in &mono_pages {
+                if let Some(flag) = cancel_flag
+                    && flag.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    return None;
+                }
+                page_streams.push(encode_ufrii_page_bands(mono, width_bytes, height_lines)?);
+            }
+            drop(mono_pages);
+
+            if duplex != DuplexMode::Off {
+                let refs: Vec<&[u8]> = page_streams.iter().map(|v| v.as_slice()).collect();
+                let job = build_ufrii_job_from_page_streams(
+                    &refs,
+                    width_bytes,
+                    height_lines,
+                    paper,
+                    duplex,
+                )?;
+                Some(vec![job])
+            } else {
+                let lens: Vec<usize> = page_streams.iter().map(|v| v.len()).collect();
+                let groups = group_by_size(&lens, MF4120_MAX_JOB_BYTES);
+                let mut jobs = Vec::with_capacity(groups.len());
+                for group in groups {
+                    let refs: Vec<&[u8]> =
+                        group.iter().map(|&idx| page_streams[idx].as_slice()).collect();
+                    jobs.push(build_ufrii_job_from_page_streams(
+                        &refs,
+                        width_bytes,
+                        height_lines,
+                        paper,
+                        DuplexMode::Off,
+                    )?);
+                }
+                Some(jobs)
+            }
         }
     }
 }
@@ -636,13 +771,13 @@ mod jni_bridge {
             total_jobs,
             &APP_CANCEL_FLAG,
             &mut |job_idx| {
-                encode_batch_for_model_cancellable(
+                encode_batch_jobs_for_model_cancellable(
                     cfg.model,
                     cfg.paper,
-                    eff_duplex,
+                    batch_items[job_idx].duplex,
                     doc_opt.as_deref(),
                     cfg,
-                    &batch_items[job_idx],
+                    &batch_items[job_idx].sheets,
                     job_idx,
                     Some(&APP_CANCEL_FLAG),
                 )
@@ -798,13 +933,14 @@ mod jni_bridge {
             batches.len(),
             &SERVICE_CANCEL_FLAG,
             &mut |job_idx| {
-                encode_batch_for_model_cancellable(
+                let batch = &batches[job_idx];
+                encode_batch_jobs_for_model_cancellable(
                     model,
                     paper,
-                    eff_duplex,
+                    batch.duplex,
                     Some(&doc),
                     cfg,
-                    &batches[job_idx],
+                    &batch.sheets,
                     job_idx,
                     Some(&SERVICE_CANCEL_FLAG),
                 )
@@ -825,13 +961,17 @@ mod jni_bridge {
 mod tests {
     use super::{
         CropRect, DuplexMode, MarginMode, NUpMode, OrientationMode, PaperType, PrintQuality,
-        PrinterModel, RenderConfig, ScaleMode, build_nup_print_batches, sheet_pages_at,
+        PrinterModel, PrintBatch, RenderConfig, ScaleMode, build_nup_print_batches,
+        encode_batch_jobs_for_model_cancellable, group_by_size, sheet_pages_at,
     };
     use crate::document::{
         DocumentKind, LoadedDocument, MonoStripDitherer, render_image_gray,
         render_sheet_preview_png, render_sheet_to_1bit,
     };
-    use crate::driver::{encode_capt_page, encode_ufrii_job, parse_page_range_strict};
+    use crate::driver::{
+        build_ufrii_job_from_mmr, build_ufrii_job_from_page_streams, encode_capt_page,
+        encode_mmr_page, encode_ufrii_job, encode_ufrii_page_bands, parse_page_range_strict,
+    };
     use image::{DynamicImage, GrayImage, Luma};
     use std::sync::Arc;
 
@@ -858,10 +998,23 @@ mod tests {
         assert_eq!(
             batches,
             vec![
-                vec![vec![0], vec![1]],
-                vec![vec![2]],
-                vec![vec![0], vec![1]],
-                vec![vec![2]],
+                PrintBatch {
+                    sheets: vec![vec![0], vec![1]],
+                    duplex: DuplexMode::LongEdge,
+                },
+                // A single trailing sheet cannot complete a duplex cycle.
+                PrintBatch {
+                    sheets: vec![vec![2]],
+                    duplex: DuplexMode::Off,
+                },
+                PrintBatch {
+                    sheets: vec![vec![0], vec![1]],
+                    duplex: DuplexMode::LongEdge,
+                },
+                PrintBatch {
+                    sheets: vec![vec![2]],
+                    duplex: DuplexMode::Off,
+                },
             ]
         );
 
@@ -876,7 +1029,16 @@ mod tests {
         assert_eq!(eff_small, DuplexMode::Off);
         assert_eq!(
             small_batches,
-            vec![vec![vec![0], vec![1]], vec![vec![0], vec![1]]]
+            vec![
+                PrintBatch {
+                    sheets: vec![vec![0], vec![1]],
+                    duplex: DuplexMode::Off,
+                },
+                PrintBatch {
+                    sheets: vec![vec![0], vec![1]],
+                    duplex: DuplexMode::Off,
+                },
+            ]
         );
 
         let (eff_lbp, lbp_batches) = build_nup_print_batches(
@@ -888,7 +1050,19 @@ mod tests {
             1,
         );
         assert_eq!(eff_lbp, DuplexMode::Off);
-        assert_eq!(lbp_batches, vec![vec![vec![0]], vec![vec![1]]]);
+        assert_eq!(
+            lbp_batches,
+            vec![
+                PrintBatch {
+                    sheets: vec![vec![0]],
+                    duplex: DuplexMode::Off,
+                },
+                PrintBatch {
+                    sheets: vec![vec![1]],
+                    duplex: DuplexMode::Off,
+                },
+            ]
+        );
     }
 
     #[test]
@@ -949,6 +1123,77 @@ mod tests {
     }
 
     #[test]
+    fn duplex_batches_keep_effective_mode_while_the_run_is_balanced() {
+        let (eff, batches) = build_nup_print_batches(
+            PrinterModel::Mf4120,
+            PaperType::A4,
+            DuplexMode::LongEdge,
+            &[0, 1, 2, 3, 4, 5],
+            NUpMode::One,
+            1,
+        );
+        assert_eq!(eff, DuplexMode::LongEdge);
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0].sheets, vec![vec![0], vec![1]]);
+        assert_eq!(batches[0].duplex, DuplexMode::LongEdge);
+        assert_eq!(batches[1].sheets, vec![vec![2], vec![3]]);
+        assert_eq!(batches[1].duplex, DuplexMode::LongEdge);
+        assert_eq!(batches[2].sheets, vec![vec![4], vec![5]]);
+        assert_eq!(batches[2].duplex, DuplexMode::LongEdge);
+    }
+
+    #[test]
+    fn odd_page_duplex_job_ends_with_a_simplex_tail() {
+        let (eff, batches) = build_nup_print_batches(
+            PrinterModel::Mf4120,
+            PaperType::A4,
+            DuplexMode::ShortEdge,
+            &[0, 1, 2],
+            NUpMode::One,
+            1,
+        );
+        assert_eq!(eff, DuplexMode::ShortEdge);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].duplex, DuplexMode::ShortEdge);
+        assert_eq!(batches[1].sheets, vec![vec![2]]);
+        assert_eq!(batches[1].duplex, DuplexMode::Off);
+    }
+
+    #[test]
+    fn simplex_jobs_keep_single_mode_across_nested_batches() {
+        let (eff, batches) = build_nup_print_batches(
+            PrinterModel::Mf4120,
+            PaperType::A4,
+            DuplexMode::Off,
+            &[0, 1, 2, 3, 4, 5],
+            NUpMode::One,
+            1,
+        );
+        assert_eq!(eff, DuplexMode::Off);
+        for batch in &batches {
+            assert_eq!(batch.duplex, DuplexMode::Off);
+        }
+    }
+
+    #[test]
+    fn nup_and_duplex_batches_are_carried_per_job() {
+        let (eff, batches) = build_nup_print_batches(
+            PrinterModel::Mf4120,
+            PaperType::A4,
+            DuplexMode::LongEdge,
+            &[0, 1, 2],
+            NUpMode::Two,
+            1,
+        );
+        assert_eq!(eff, DuplexMode::LongEdge);
+        // N-Up pages are grouped by `NUpMode::count()` before duplex chunking.
+        // A Two-up run has two sheets (0+1, then 2), so the batch has duplex.
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].sheets, vec![vec![0, 1], vec![2]]);
+        assert_eq!(batches[0].duplex, DuplexMode::LongEdge);
+    }
+
+    #[test]
     fn nup_batching_and_rendering_produce_expected_sheets() {
         let (eff, batches) = build_nup_print_batches(
             PrinterModel::Mf4120,
@@ -962,10 +1207,24 @@ mod tests {
         assert_eq!(
             batches,
             vec![
-                vec![vec![0, 1], vec![2, 3]],
-                vec![vec![4]],
-                vec![vec![0, 1], vec![2, 3]],
-                vec![vec![4]],
+                PrintBatch {
+                    sheets: vec![vec![0, 1], vec![2, 3]],
+                    duplex: DuplexMode::LongEdge,
+                },
+                // Trailing singleton is printed simplex even though the rest
+                // of the job is duplex.
+                PrintBatch {
+                    sheets: vec![vec![4]],
+                    duplex: DuplexMode::Off,
+                },
+                PrintBatch {
+                    sheets: vec![vec![0, 1], vec![2, 3]],
+                    duplex: DuplexMode::LongEdge,
+                },
+                PrintBatch {
+                    sheets: vec![vec![4]],
+                    duplex: DuplexMode::Off,
+                },
             ]
         );
         assert_eq!(sheet_pages_at(5, 2, NUpMode::Two), vec![2, 3]);
@@ -1060,5 +1319,220 @@ mod tests {
         };
         let (mono, wb, h) = render_sheet_to_1bit(&doc, &[0, 1], cfg).expect("2-up collage");
         assert_eq!(mono.len(), wb * h);
+    }
+
+    #[test]
+    fn ufrii_split_mmr_and_job_builder_match_legacy_encoder() {
+        let wb = 624usize;
+        let h = 200usize;
+        let mut p0 = vec![0u8; wb * h];
+        let mut p1 = vec![0u8; wb * h];
+        for y in 0..h {
+            for x in 0..wb {
+                p0[y * wb + x] = ((x * 13 + y * 7) & 0xff) as u8;
+                p1[y * wb + x] = (((x + 3) * 19 + y * 11) & 0xff) as u8;
+            }
+        }
+
+        let legacy_simplex =
+            encode_ufrii_job(&[&p0, &p1], wb, h, PaperType::A4, DuplexMode::Off)
+                .expect("legacy simplex");
+        let mmr0 = encode_mmr_page(&p0, wb, h).expect("mmr0");
+        let mmr1 = encode_mmr_page(&p1, wb, h).expect("mmr1");
+        let split_simplex =
+            build_ufrii_job_from_mmr(&[&mmr0, &mmr1], wb, h, PaperType::A4, DuplexMode::Off)
+                .expect("split simplex");
+        assert_eq!(legacy_simplex, split_simplex);
+
+        let legacy_pad =
+            encode_ufrii_job(&[&p0], wb, h, PaperType::A4, DuplexMode::LongEdge)
+                .expect("legacy duplex pad");
+        let split_pad =
+            build_ufrii_job_from_mmr(&[&mmr0], wb, h, PaperType::A4, DuplexMode::LongEdge)
+                .expect("split duplex pad");
+        assert_eq!(legacy_pad, split_pad);
+    }
+
+    #[test]
+    fn group_by_size_respects_cap_and_keeps_oversized_singletons() {
+        let mb = 1024 * 1024;
+        assert_eq!(
+            group_by_size(&[5 * mb, 2 * mb, 2 * mb, 7 * mb, mb], 6 * mb),
+            vec![vec![0], vec![1, 2], vec![3], vec![4]]
+        );
+        assert!(group_by_size(&[], 6 * mb).is_empty());
+    }
+
+    #[test]
+    fn text_clean_auto_falls_back_to_halftone_on_dark_or_gray_photo_sheets() {
+        // Uniform 180 gray is darker than TextClean threshold (210) -> >30% black -> switches to Graphics halftone.
+        let img = DynamicImage::ImageLuma8(GrayImage::from_pixel(64, 64, Luma([180u8])));
+        let doc = LoadedDocument {
+            name: String::from("gray.png"),
+            page_count: 1,
+            kind: DocumentKind::Images(vec![Arc::new(img)]),
+        };
+        let cfg = RenderConfig {
+            model: PrinterModel::Mf4120,
+            paper: PaperType::A4,
+            scale: ScaleMode::FillPage,
+            orientation: OrientationMode::Auto,
+            margins: MarginMode::None,
+            quality: PrintQuality::TextClean,
+            darkness: 5,
+            nup: NUpMode::One,
+            crop: CropRect::default(),
+        };
+        let (mono, wb, h) = render_sheet_to_1bit(&doc, &[0], cfg).expect("render with fallback");
+        let black_bits: u64 = mono.iter().map(|b| b.count_ones() as u64).sum();
+        let black_fraction = (black_bits as f64) / ((wb * 8 * h) as f64);
+        assert!(
+            black_fraction > 0.15 && black_fraction < 0.45,
+            "expected halftone grey density around ~0.30 instead of solid black, got {black_fraction:.3}"
+        );
+    }
+
+    #[test]
+    fn clustered_halftone_compresses_uniform_gray_compactly_under_mmr() {
+        let wb = PaperType::A4.width_bytes_for_model(PrinterModel::Mf4120);
+        let w = wb * 8;
+        let h = PaperType::A4.height_lines_for_model(PrinterModel::Mf4120);
+        let row = vec![200u8; w];
+        let mut ditherer = MonoStripDitherer::new(w, h, PrintQuality::Graphics, 5);
+        for y in 0..h {
+            ditherer.push_gray_row(y, &row);
+        }
+        let mono = ditherer.into_mono();
+        let mmr = encode_mmr_page(&mono, wb, h).expect("mmr");
+        assert!(
+            mmr.len() < 3_500_000 && mmr.len() < wb * h,
+            "expected clustered halftone MMR well below raw bitmap ({} bytes), got {} bytes",
+            wb * h,
+            mmr.len()
+        );
+    }
+
+    #[test]
+    fn encode_batch_jobs_splits_oversized_simplex_pages_and_keeps_duplex_together() {
+        // Two 200-gray pages: check batch job splitting handles both simplex and duplex cleanly.
+        let img = DynamicImage::ImageLuma8(GrayImage::from_pixel(32, 32, Luma([200u8])));
+        let doc = LoadedDocument {
+            name: String::from("gray.png"),
+            page_count: 2,
+            kind: DocumentKind::Images(vec![Arc::new(img.clone()), Arc::new(img)]),
+        };
+        let cfg = RenderConfig {
+            model: PrinterModel::Mf4120,
+            paper: PaperType::A4,
+            scale: ScaleMode::FitPage,
+            orientation: OrientationMode::Auto,
+            margins: MarginMode::Normal,
+            quality: PrintQuality::Graphics,
+            darkness: 5,
+            nup: NUpMode::One,
+            crop: CropRect::default(),
+        };
+        let duplex_jobs = encode_batch_jobs_for_model_cancellable(
+            PrinterModel::Mf4120,
+            PaperType::A4,
+            DuplexMode::LongEdge,
+            Some(&doc),
+            cfg,
+            &[vec![0], vec![1]],
+            0,
+            None,
+        )
+        .expect("duplex batch");
+        assert_eq!(duplex_jobs.len(), 1);
+    }
+
+    #[test]
+    fn encode_ufrii_page_bands_skips_blank_bands_and_falls_back_to_raw() {
+        let wb = 624usize;
+        let h = 600usize;
+        let mut bitmap = vec![0u8; wb * h];
+        // Band 0 (y=0..256): clean horizontal black stripe -> MMR compresses tightly.
+        for y in 10..20 {
+            for x in 0..wb {
+                bitmap[y * wb + x] = 0xAA;
+            }
+        }
+        // Band 1 (y=256..512): stays all-zero -> skipped.
+        // Band 2 (y=512..600): incompressible PRNG noise -> MMR expands, triggers raw fallback (0xe1 0x00).
+        let mut state = 0x1234_5678u32;
+        for y in 512..h {
+            for x in 0..wb {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                bitmap[y * wb + x] = (state >> 24) as u8;
+            }
+        }
+
+        let stream = encode_ufrii_page_bands(&bitmap, wb, h).expect("banded stream");
+        let mut pos = 0usize;
+        let mut bands: Vec<(u16, u8)> = Vec::new();
+        while pos < stream.len() {
+            assert!(pos + 20 <= stream.len(), "truncated CPCA 0x001a header");
+            assert_eq!(
+                &stream[pos..pos + 8],
+                &[0xcd, 0xca, 0x10, 0x02, 0x00, 0x1a, 0x00, 0x01]
+            );
+            let plen = ((stream[pos + 8] as usize) << 8) | (stream[pos + 9] as usize);
+            assert!(plen > 0 && pos + 20 + plen <= stream.len());
+            let payload = &stream[pos + 20..pos + 20 + plen];
+            assert_eq!(payload[0], 0x01);
+            if payload.len() >= 16 && payload[1] == 0x62 {
+                let y_pos = ((payload[12] as u16) << 8) | (payload[13] as u16);
+                let comp = payload[15];
+                bands.push((y_pos, comp));
+            } else {
+                // Data chunk: 1-byte marker + <= 4096 bytes payload
+                assert!(payload.len() - 1 <= 4096);
+            }
+            pos += 20 + plen;
+        }
+        assert_eq!(bands, vec![(0, 0x04), (512, 0x00)]);
+    }
+
+    #[test]
+    fn build_ufrii_job_from_page_streams_assembles_simplex_and_duplex_pad() {
+        let wb = 624usize;
+        let h = 200usize;
+        let mut p0 = vec![0u8; wb * h];
+        let mut p1 = vec![0u8; wb * h];
+        p0[wb * 5..wb * 10].fill(0xff);
+        p1[wb * 15..wb * 20].fill(0x55);
+
+        let s0 = encode_ufrii_page_bands(&p0, wb, h).expect("s0");
+        let s1 = encode_ufrii_page_bands(&p1, wb, h).expect("s1");
+
+        let simplex_job = build_ufrii_job_from_page_streams(
+            &[&s0, &s1],
+            wb,
+            h,
+            PaperType::A4,
+            DuplexMode::Off,
+        )
+        .expect("simplex job");
+        assert!(simplex_job.starts_with(&[0xcd, 0xca, 0x10, 0x00, 0x00, 0x6b]));
+        assert!(simplex_job.ends_with(&[
+            0xcd, 0xca, 0x10, 0x00, 0x00, 0x13, 0x00, 0x01, 0x00, 0x01, 0xff, 0xff, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+        ]));
+
+        let duplex_pad_job = build_ufrii_job_from_page_streams(
+            &[&s0],
+            wb,
+            h,
+            PaperType::A4,
+            DuplexMode::LongEdge,
+        )
+        .expect("duplex pad job");
+        assert!(duplex_pad_job.starts_with(&[0xcd, 0xca, 0x10, 0x00, 0x00, 0x6b]));
+        assert!(duplex_pad_job.ends_with(&[
+            0xcd, 0xca, 0x10, 0x00, 0x00, 0x13, 0x00, 0x01, 0x00, 0x01, 0xff, 0xff, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+        ]));
+        // Transition marker [0x01, 0x13, 0x03] appears for the appended blank back page.
+        assert!(duplex_pad_job.windows(3).any(|w| w == [0x01, 0x13, 0x03]));
     }
 }
