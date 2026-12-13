@@ -43,11 +43,32 @@ jobs:
           channel: stable
           cache: true
 
+      - name: Configure Android release signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_STORE_PASSWORD" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/canon-release.jks
+            printf 'storeFile=canon-release.jks\nkeyAlias=%s\nstorePassword=%s\nkeyPassword=%s\n' \
+              "$ANDROID_KEY_ALIAS" "$ANDROID_STORE_PASSWORD" "${ANDROID_KEY_PASSWORD:-$ANDROID_STORE_PASSWORD}" \
+              > android/key.properties
+            echo "Configured release signing keystore."
+          else
+            echo "Release signing secrets not set; Gradle will fall back to debug signing."
+          fi
+
       - name: Build production APK
         run: |
           sed -i '/^org\.gradle\.java\.home=/d' android/gradle.properties
           flutter pub get
           flutter build apk --release --flavor production
+
+      - name: Clean up release signing files
+        if: always()
+        run: rm -f android/key.properties android/canon-release.jks
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
