@@ -123,6 +123,43 @@ static int append_bdl_page_setup(
     return idx + (int)sizeof(setup);
 }
 
+#define MF4120_MAX_BAND_LINES 256
+#define MF4120_MAX_BAND_RAW_BYTES 262144
+
+/*
+ * Appends the BDL image payload length (`0xd7` parameter + `0x9d`/`0x9e` data
+ * block header). Confirmed in CNLB0M.dll (`0x71b018a0` + `sub_71b3b4f4`):
+ * `0xd7` uses `%1d` (signed: `0xa4` only for <= 0x7FFF, else `0xa8`) for both
+ * MMR and RAW, and the block header (`sub_71b3c2ec`) switches at `< 0xFFFF`.
+ */
+static int append_bdl_data_length(uint8_t *buf, int idx, uint32_t data_len) {
+    buf[idx++] = 0xd7;
+    if (data_len <= 0x7FFF) {
+        buf[idx++] = 0xa4;
+        buf[idx++] = (uint8_t)((data_len >> 8) & 0xff);
+        buf[idx++] = (uint8_t)(data_len & 0xff);
+    } else {
+        buf[idx++] = 0xa8;
+        buf[idx++] = (uint8_t)((data_len >> 24) & 0xff);
+        buf[idx++] = (uint8_t)((data_len >> 16) & 0xff);
+        buf[idx++] = (uint8_t)((data_len >> 8) & 0xff);
+        buf[idx++] = (uint8_t)(data_len & 0xff);
+    }
+
+    if (data_len < 0xFFFF) {
+        buf[idx++] = 0x9d;
+        buf[idx++] = (uint8_t)((data_len >> 8) & 0xff);
+        buf[idx++] = (uint8_t)(data_len & 0xff);
+    } else {
+        buf[idx++] = 0x9e;
+        buf[idx++] = (uint8_t)((data_len >> 24) & 0xff);
+        buf[idx++] = (uint8_t)((data_len >> 16) & 0xff);
+        buf[idx++] = (uint8_t)((data_len >> 8) & 0xff);
+        buf[idx++] = (uint8_t)(data_len & 0xff);
+    }
+    return idx;
+}
+
 static int append_bdl_image_body(
     uint8_t *buf,
     int idx,
@@ -142,29 +179,7 @@ static int append_bdl_image_body(
     };
     memcpy(buf + idx, body, sizeof(body));
     idx += (int)sizeof(body);
-
-    if (mmr_len <= 0xFFFF) {
-        buf[idx++] = 0xd7;
-        buf[idx++] = 0xa4;
-        buf[idx++] = (uint8_t)((mmr_len >> 8) & 0xff);
-        buf[idx++] = (uint8_t)(mmr_len & 0xff);
-        buf[idx++] = 0x9d;
-        buf[idx++] = (uint8_t)((mmr_len >> 8) & 0xff);
-        buf[idx++] = (uint8_t)(mmr_len & 0xff);
-    } else {
-        buf[idx++] = 0xd7;
-        buf[idx++] = 0xa8;
-        buf[idx++] = (uint8_t)((mmr_len >> 24) & 0xff);
-        buf[idx++] = (uint8_t)((mmr_len >> 16) & 0xff);
-        buf[idx++] = (uint8_t)((mmr_len >> 8) & 0xff);
-        buf[idx++] = (uint8_t)(mmr_len & 0xff);
-        buf[idx++] = 0x9e;
-        buf[idx++] = (uint8_t)((mmr_len >> 24) & 0xff);
-        buf[idx++] = (uint8_t)((mmr_len >> 16) & 0xff);
-        buf[idx++] = (uint8_t)((mmr_len >> 8) & 0xff);
-        buf[idx++] = (uint8_t)(mmr_len & 0xff);
-    }
-    return idx;
+    return append_bdl_data_length(buf, idx, mmr_len);
 }
 
 static void write_bdl_band(
@@ -194,26 +209,7 @@ static void write_bdl_band(
     hdr_bdl[idx++] = (uint8_t)(y_pos & 0xff);
     hdr_bdl[idx++] = 0xe1;
     hdr_bdl[idx++] = comp;
-    hdr_bdl[idx++] = 0xd7;
-    if (data_len <= 0xFFFF) {
-        hdr_bdl[idx++] = (comp == 0x04) ? 0xa4 : 0x84;
-        hdr_bdl[idx++] = (uint8_t)((data_len >> 8) & 0xff);
-        hdr_bdl[idx++] = (uint8_t)(data_len & 0xff);
-        hdr_bdl[idx++] = 0x9d;
-        hdr_bdl[idx++] = (uint8_t)((data_len >> 8) & 0xff);
-        hdr_bdl[idx++] = (uint8_t)(data_len & 0xff);
-    } else {
-        hdr_bdl[idx++] = (comp == 0x04) ? 0xa8 : 0x88;
-        hdr_bdl[idx++] = (uint8_t)((data_len >> 24) & 0xff);
-        hdr_bdl[idx++] = (uint8_t)((data_len >> 16) & 0xff);
-        hdr_bdl[idx++] = (uint8_t)((data_len >> 8) & 0xff);
-        hdr_bdl[idx++] = (uint8_t)(data_len & 0xff);
-        hdr_bdl[idx++] = 0x9e;
-        hdr_bdl[idx++] = (uint8_t)((data_len >> 24) & 0xff);
-        hdr_bdl[idx++] = (uint8_t)((data_len >> 16) & 0xff);
-        hdr_bdl[idx++] = (uint8_t)((data_len >> 8) & 0xff);
-        hdr_bdl[idx++] = (uint8_t)(data_len & 0xff);
-    }
+    idx = append_bdl_data_length(hdr_bdl, idx, data_len);
     write_cpca_data_packet(b, hdr_bdl, idx);
     sb_append_data_chunks(b, data, data_len);
 }
@@ -317,13 +313,19 @@ uint8_t* ufrii_encode_page_bands(
         return NULL;
     }
 
-    const int BAND_LINES = 256;
+    int max_band_lines = MF4120_MAX_BAND_RAW_BYTES / width_bytes;
+    if (max_band_lines > MF4120_MAX_BAND_LINES) {
+        max_band_lines = MF4120_MAX_BAND_LINES;
+    }
+    if (max_band_lines < 1) {
+        max_band_lines = 1;
+    }
     int width_pixels = width_bytes * 8;
     StreamBuf b = { NULL, 0, 0, 0 };
     int emitted_bands = 0;
 
-    for (int y = 0; y < height_lines; y += BAND_LINES) {
-        int band_h = (height_lines - y > BAND_LINES) ? BAND_LINES : (height_lines - y);
+    for (int y = 0; y < height_lines; y += max_band_lines) {
+        int band_h = (height_lines - y > max_band_lines) ? max_band_lines : (height_lines - y);
         const uint8_t *band_ptr = bitmap + ((size_t)y * (size_t)width_bytes);
         size_t band_raw_len = (size_t)width_bytes * (size_t)band_h;
 
@@ -339,11 +341,12 @@ uint8_t* ufrii_encode_page_bands(
         }
 
         int band_mmr_len = 0;
-        uint8_t *band_mmr = encode_mmr_page_alloc(
+        uint8_t *band_mmr = encode_mmr_band_bounded(
             band_ptr,
             width_pixels,
             width_bytes,
             band_h,
+            band_raw_len,
             &band_mmr_len
         );
         if (band_mmr && band_mmr_len > 0 && (size_t)band_mmr_len < band_raw_len) {

@@ -1555,6 +1555,73 @@ mod tests {
         assert_eq!(duplex_jobs.len(), 1);
     }
 
+    fn parse_page_band_stream(stream: &[u8]) -> Vec<(u16, u16, u8, u8, u8, u32)> {
+        let mut pos = 0usize;
+        let mut remaining_data = 0usize;
+        let mut bands = Vec::new();
+        while pos < stream.len() {
+            assert!(pos + 20 <= stream.len(), "truncated CPCA 0x001a header");
+            assert_eq!(
+                &stream[pos..pos + 8],
+                &[0xcd, 0xca, 0x10, 0x02, 0x00, 0x1a, 0x00, 0x01]
+            );
+            let plen = ((stream[pos + 8] as usize) << 8) | (stream[pos + 9] as usize);
+            assert!(plen > 0 && pos + 20 + plen <= stream.len());
+            let payload = &stream[pos + 20..pos + 20 + plen];
+            assert_eq!(payload[0], 0x01);
+            if remaining_data > 0 {
+                let chunk_len = payload.len() - 1;
+                assert!(chunk_len <= 4096);
+                assert!(chunk_len <= remaining_data);
+                remaining_data -= chunk_len;
+            } else {
+                assert!(payload.len() >= 18 && payload[1] == 0x62);
+                let band_h = u16::from_be_bytes([payload[6], payload[7]]);
+                let y_pos = u16::from_be_bytes([payload[12], payload[13]]);
+                let comp = payload[15];
+                assert_eq!(payload[16], 0xd7);
+                let d7_type = payload[17];
+                let (d7_len, next_idx) = match d7_type {
+                    0xa4 => (u16::from_be_bytes([payload[18], payload[19]]) as u32, 20usize),
+                    0xa8 => (
+                        u32::from_be_bytes([payload[18], payload[19], payload[20], payload[21]]),
+                        22usize,
+                    ),
+                    other => panic!("unexpected 0xd7 type byte: 0x{other:02x}"),
+                };
+                if d7_len <= 0x7FFF {
+                    assert_eq!(d7_type, 0xa4);
+                } else {
+                    assert_eq!(d7_type, 0xa8);
+                }
+                let data_tag = payload[next_idx];
+                let data_len = match data_tag {
+                    0x9d => {
+                        assert!(d7_len < 0xFFFF);
+                        u16::from_be_bytes([payload[next_idx + 1], payload[next_idx + 2]]) as u32
+                    }
+                    0x9e => {
+                        assert!(d7_len >= 0xFFFF);
+                        u32::from_be_bytes([
+                            payload[next_idx + 1],
+                            payload[next_idx + 2],
+                            payload[next_idx + 3],
+                            payload[next_idx + 4],
+                        ])
+                    }
+                    other => panic!("unexpected data tag: 0x{other:02x}"),
+                };
+                assert_eq!(d7_len, data_len);
+                remaining_data = data_len as usize;
+                bands.push((y_pos, band_h, comp, d7_type, data_tag, data_len));
+            }
+            pos += 20 + plen;
+        }
+        assert_eq!(pos, stream.len());
+        assert_eq!(remaining_data, 0);
+        bands
+    }
+
     #[test]
     fn encode_ufrii_page_bands_skips_blank_bands_and_falls_back_to_raw() {
         let wb = 624usize;
@@ -1577,29 +1644,42 @@ mod tests {
         }
 
         let stream = encode_ufrii_page_bands(&bitmap, wb, h).expect("banded stream");
-        let mut pos = 0usize;
-        let mut bands: Vec<(u16, u8)> = Vec::new();
-        while pos < stream.len() {
-            assert!(pos + 20 <= stream.len(), "truncated CPCA 0x001a header");
-            assert_eq!(
-                &stream[pos..pos + 8],
-                &[0xcd, 0xca, 0x10, 0x02, 0x00, 0x1a, 0x00, 0x01]
-            );
-            let plen = ((stream[pos + 8] as usize) << 8) | (stream[pos + 9] as usize);
-            assert!(plen > 0 && pos + 20 + plen <= stream.len());
-            let payload = &stream[pos + 20..pos + 20 + plen];
-            assert_eq!(payload[0], 0x01);
-            if payload.len() >= 16 && payload[1] == 0x62 {
-                let y_pos = ((payload[12] as u16) << 8) | (payload[13] as u16);
-                let comp = payload[15];
-                bands.push((y_pos, comp));
-            } else {
-                // Data chunk: 1-byte marker + <= 4096 bytes payload
-                assert!(payload.len() - 1 <= 4096);
+        let bands = parse_page_band_stream(&stream);
+        assert_eq!(bands.len(), 2);
+        assert_eq!(bands[0].0, 0);
+        assert_eq!(bands[0].1, 256);
+        assert_eq!(bands[0].2, 0x04);
+        assert_eq!(bands[0].3, 0xa4);
+        assert_eq!(bands[0].4, 0x9d);
+        assert_eq!(
+            bands[1],
+            (512, 88, 0x00, 0xa8, 0x9d, (88 * wb) as u32)
+        );
+    }
+
+    #[test]
+    fn encode_ufrii_page_bands_uses_signed_d7_a8_across_full_dense_a4_page() {
+        let wb = PaperType::A4.width_bytes_for_model(PrinterModel::Mf4120);
+        let h = PaperType::A4.height_lines_for_model(PrinterModel::Mf4120);
+        let mut bitmap = vec![0u8; wb * h];
+        // Dense noise over an entire A4 page -> 28 bands (27 * 256 lines + 104 lines), all RAW fallback.
+        let mut state = 0x9E37_79B9u32;
+        for row in 0..h {
+            for col in 0..wb {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                bitmap[row * wb + col] = (state >> 24) as u8;
             }
-            pos += 20 + plen;
         }
-        assert_eq!(bands, vec![(0, 0x04), (512, 0x00)]);
+
+        let stream = encode_ufrii_page_bands(&bitmap, wb, h).expect("dense A4 bands");
+        let bands = parse_page_band_stream(&stream);
+        assert_eq!(bands.len(), 28);
+        assert_eq!(bands[0], (0, 256, 0x00, 0xa8, 0x9e, (256 * wb) as u32));
+        // Tail 104-line band = 64896 bytes (0xFD80): > 0x7FFF so d7=0xa8, < 0xFFFF so tag=0x9d.
+        assert_eq!(
+            bands[27],
+            (27 * 256, 104, 0x00, 0xa8, 0x9d, (104 * wb) as u32)
+        );
     }
 
     #[test]

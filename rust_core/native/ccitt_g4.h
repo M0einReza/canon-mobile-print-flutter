@@ -226,14 +226,21 @@ static int canon_run_to_mr(CanonBitWriter *bw, int width_pixels, const uint16_t 
     return 1;
 }
 
-static inline uint8_t *encode_mmr_page_alloc(
+static inline uint8_t *encode_mmr_band_bounded(
     const uint8_t *bitmap,
     int width_pixels,
     int width_bytes,
     int height_lines,
+    size_t max_bytes,
     int *out_len
 ) {
-    size_t initial_cap = ((size_t)width_bytes * (size_t)height_lines) / 2 + 65536;
+    if (!bitmap || width_pixels <= 0 || width_bytes <= 0 || height_lines <= 0 || max_bytes == 0) {
+        if (out_len) *out_len = 0;
+        return NULL;
+    }
+
+    size_t raw_est = ((size_t)width_bytes * (size_t)height_lines) / 2 + 65536;
+    size_t initial_cap = (max_bytes != SIZE_MAX && raw_est > max_bytes + 64) ? (max_bytes + 64) : raw_est;
     CanonBitWriter bw;
     bw.buf = (uint8_t *)calloc(initial_cap, 1);
     bw.max_bytes = initial_cap;
@@ -271,6 +278,13 @@ static inline uint8_t *encode_mmr_page_alloc(
             if (out_len) *out_len = 0;
             return NULL;
         }
+        if (max_bytes != SIZE_MAX && ((bw.bit_pos + 7) >> 3) > max_bytes) {
+            free(buf0);
+            free(buf1);
+            free(bw.buf);
+            if (out_len) *out_len = 0;
+            return NULL;
+        }
 
         uint16_t *tmp = ref;
         ref = cur;
@@ -287,10 +301,26 @@ static inline uint8_t *encode_mmr_page_alloc(
 
     free(buf0);
     free(buf1);
+    size_t final_bytes = (bw.bit_pos + 7) >> 3;
+    if (max_bytes != SIZE_MAX && final_bytes > max_bytes) {
+        free(bw.buf);
+        if (out_len) *out_len = 0;
+        return NULL;
+    }
     if (out_len) {
-        *out_len = (int)((bw.bit_pos + 7) >> 3);
+        *out_len = (int)final_bytes;
     }
     return bw.buf;
+}
+
+static inline uint8_t *encode_mmr_page_alloc(
+    const uint8_t *bitmap,
+    int width_pixels,
+    int width_bytes,
+    int height_lines,
+    int *out_len
+) {
+    return encode_mmr_band_bounded(bitmap, width_pixels, width_bytes, height_lines, SIZE_MAX, out_len);
 }
 
 #endif
