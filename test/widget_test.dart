@@ -39,6 +39,10 @@ void main() {
                 return <int>[1, 2, 4];
               }
               return null;
+            case 'getPrintLogs':
+              return '[+0.001s] JOB: sample log';
+            case 'clearPrintLogs':
+              return null;
             default:
               return null;
           }
@@ -83,6 +87,59 @@ void main() {
     final manual = lbp.copyWith(manualDuplex: true);
     expect(manual.manualDuplex, isTrue);
     expect(manual.effectiveDuplex, DuplexMode.off);
+
+    const envOriginal = PrintSettings(
+      model: PrinterModel.mf4120,
+      paper: PaperType.envelope,
+      envelopeSize: EnvelopeSize.dl,
+      tonerSave: true,
+    );
+    final envDecoded = PrintSettings.fromPrefsJson(envOriginal.toPrefsJson());
+    expect(envDecoded.envelopeSize, EnvelopeSize.dl);
+    expect(envDecoded.tonerSave, isTrue);
+    expect(envDecoded.effectiveTonerSave, isTrue);
+    expect(envDecoded.previewAspectRatio, closeTo(220.0 / 110.0, 0.0001));
+    expect(
+      envDecoded.copyWith(model: PrinterModel.lbp1120).effectiveTonerSave,
+      isFalse,
+    );
+
+    final legacy = PrintSettings.fromPrefsJson('{"model":1,"paper":6}');
+    expect(legacy.envelopeSize, EnvelopeSize.com10);
+    expect(legacy.tonerSave, isFalse);
+  });
+
+  testWidgets('MF4120 shows Envelope size picker and Toner Save chip', (
+    tester,
+  ) async {
+    Future<void> tapVisible(String label) async {
+      final f = find.text(label);
+      await tester.ensureVisible(f);
+      await tester.pump();
+      await tester.tap(f);
+      await tester.pump();
+    }
+
+    await tester.pumpWidget(const CanonMobilePrintApp());
+    await tester.pump(const Duration(milliseconds: 900));
+
+    // LBP-1120 default hides MF4120-only controls.
+    await tapVisible('Envelope');
+    expect(find.text('COM10'), findsNothing);
+    await tapVisible('Quality');
+    expect(find.text('Toner Save'), findsNothing);
+
+    // Switch to MF4120 -> Toner Save appears on Quality tab, Envelope sizes on Quick tab.
+    await tapVisible('MF4120');
+    expect(find.text('Toner Save'), findsOneWidget);
+    await tapVisible('Toner Save');
+    expect(find.textContaining('TS'), findsOneWidget);
+
+    await tapVisible('Quick');
+    expect(find.text('Monarch'), findsOneWidget);
+    expect(find.text('COM10'), findsOneWidget);
+    expect(find.text('DL'), findsOneWidget);
+    expect(find.text('C5'), findsOneWidget);
   });
 
   test(

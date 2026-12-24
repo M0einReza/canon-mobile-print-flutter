@@ -45,6 +45,25 @@ enum PaperType {
   );
 }
 
+enum EnvelopeSize {
+  monarch(0, 'Monarch', 190.5 / 98.4),
+  com10(1, 'COM10', 241.3 / 104.7),
+  dl(2, 'DL', 220.0 / 110.0),
+  c5(3, 'C5', 229.0 / 162.0);
+
+  const EnvelopeSize(this.nativeIdx, this.label, this.aspectRatio);
+  final int nativeIdx;
+  final String label;
+
+  /// Height / width ratio matching `PaperType.aspectRatioFor`.
+  final double aspectRatio;
+
+  static EnvelopeSize fromIdx(int idx) => EnvelopeSize.values.firstWhere(
+    (e) => e.nativeIdx == idx,
+    orElse: () => EnvelopeSize.com10,
+  );
+}
+
 enum DuplexMode {
   off(0, 'Off'),
   longEdge(1, 'Long Edge'),
@@ -170,6 +189,7 @@ class PrintSettings {
   const PrintSettings({
     this.model = PrinterModel.lbp1120,
     this.paper = PaperType.a4,
+    this.envelopeSize = EnvelopeSize.com10,
     this.duplex = DuplexMode.off,
     this.manualDuplex = false,
     this.copies = 1,
@@ -180,12 +200,14 @@ class PrintSettings {
     this.margins = MarginMode.normal,
     this.quality = PrintQuality.textClean,
     this.darkness = 5,
+    this.tonerSave = false,
     this.nup = NUpMode.one,
     this.crop = CropPreset.full,
   });
 
   final PrinterModel model;
   final PaperType paper;
+  final EnvelopeSize envelopeSize;
   final DuplexMode duplex;
   final bool manualDuplex;
   final int copies;
@@ -196,8 +218,16 @@ class PrintSettings {
   final MarginMode margins;
   final PrintQuality quality;
   final int darkness;
+  final bool tonerSave;
   final NUpMode nup;
   final CropPreset crop;
+
+  bool get effectiveTonerSave => model == PrinterModel.mf4120 && tonerSave;
+
+  double get previewAspectRatio =>
+      (model == PrinterModel.mf4120 && paper == PaperType.envelope)
+      ? envelopeSize.aspectRatio
+      : paper.aspectRatioFor(model);
 
   DuplexMode get effectiveDuplex =>
       (model == PrinterModel.mf4120 && paper.supportsDuplex && !manualDuplex)
@@ -207,6 +237,7 @@ class PrintSettings {
   PrintSettings copyWith({
     PrinterModel? model,
     PaperType? paper,
+    EnvelopeSize? envelopeSize,
     DuplexMode? duplex,
     bool? manualDuplex,
     int? copies,
@@ -217,6 +248,7 @@ class PrintSettings {
     MarginMode? margins,
     PrintQuality? quality,
     int? darkness,
+    bool? tonerSave,
     NUpMode? nup,
     CropPreset? crop,
   }) {
@@ -235,6 +267,7 @@ class PrintSettings {
     return PrintSettings(
       model: nextModel,
       paper: nextPaper,
+      envelopeSize: envelopeSize ?? this.envelopeSize,
       duplex: nextDuplex,
       manualDuplex: nextManual,
       copies: (copies ?? this.copies).clamp(1, 99),
@@ -245,6 +278,7 @@ class PrintSettings {
       margins: margins ?? this.margins,
       quality: quality ?? this.quality,
       darkness: (darkness ?? this.darkness).clamp(1, 9),
+      tonerSave: tonerSave ?? this.tonerSave,
       nup: nup ?? this.nup,
       crop: crop ?? this.crop,
     );
@@ -253,8 +287,10 @@ class PrintSettings {
   String toPrefsJson() => jsonEncode({
     'model': model.nativeIdx,
     'paper': paper.nativeIdx,
+    'envelopeSize': envelopeSize.nativeIdx,
     'quality': quality.nativeIdx,
     'darkness': darkness,
+    'tonerSave': tonerSave,
     'scale': scale.nativeIdx,
     'orientation': orientation.nativeIdx,
     'margins': margins.nativeIdx,
@@ -269,8 +305,12 @@ class PrintSettings {
       return PrintSettings(
         model: PrinterModel.fromIdx((map['model'] as num?)?.toInt() ?? 0),
         paper: PaperType.fromIdx((map['paper'] as num?)?.toInt() ?? 0),
+        envelopeSize: EnvelopeSize.fromIdx(
+          (map['envelopeSize'] as num?)?.toInt() ?? 1,
+        ),
         quality: PrintQuality.fromIdx((map['quality'] as num?)?.toInt() ?? 0),
         darkness: ((map['darkness'] as num?)?.toInt() ?? 5).clamp(1, 9),
+        tonerSave: (map['tonerSave'] as bool?) ?? false,
         scale: ScaleMode.fromIdx((map['scale'] as num?)?.toInt() ?? 0),
         orientation: OrientationMode.fromIdx(
           (map['orientation'] as num?)?.toInt() ?? 0,

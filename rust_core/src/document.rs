@@ -2,7 +2,8 @@
 //! layout transforms (scale/orientation/margins/N-Up), quality/darkness tuning,
 //! and PNG preview generation.
 
-use crate::driver::{PaperType, PrinterModel};
+use crate::diag;
+use crate::driver::{EnvelopeSize, PaperType, PrinterModel, mf4120_hw_margin_fractions};
 use image::imageops::FilterType;
 use image::{ColorType, DynamicImage, GenericImageView, ImageEncoder, codecs::png::PngEncoder};
 #[cfg(target_os = "android")]
@@ -73,6 +74,24 @@ impl MarginMode {
             MarginMode::Narrow => 0.02,
             MarginMode::None => 0.0,
         }
+    }
+}
+
+/// Effective `(x_fraction, y_fraction)` margins; clamps `MF4120` to `MF4100ZK.XPD` hardware floor.
+pub fn effective_margin_fractions(
+    margins: MarginMode,
+    model: PrinterModel,
+    paper: PaperType,
+    envelope_size: EnvelopeSize,
+) -> (f32, f32) {
+    let base = margins.margin_fraction();
+    if model != PrinterModel::Mf4120 {
+        return (base, base);
+    }
+    let (hw_x, hw_y) = mf4120_hw_margin_fractions(paper, envelope_size);
+    match margins {
+        MarginMode::None => (hw_x, hw_y),
+        MarginMode::Narrow | MarginMode::Normal => (base.max(hw_x), base.max(hw_y)),
     }
 }
 
@@ -179,11 +198,13 @@ pub struct LoadedDocument {
 pub struct RenderConfig {
     pub model: PrinterModel,
     pub paper: PaperType,
+    pub envelope_size: EnvelopeSize,
     pub scale: ScaleMode,
     pub orientation: OrientationMode,
     pub margins: MarginMode,
     pub quality: PrintQuality,
     pub darkness: i32,
+    pub toner_save: bool,
     pub nup: NUpMode,
     pub crop: CropRect,
 }
@@ -420,7 +441,7 @@ mod android_pdf {
         paper_width_in: f32,
         scale_mode: ScaleMode,
         orientation: OrientationMode,
-        margins: MarginMode,
+        margin_fracs: (f32, f32),
         crop: CropRect,
         cancel_flag: Option<&AtomicBool>,
         on_row: &mut dyn FnMut(usize, &[u8]),
@@ -518,8 +539,8 @@ mod android_pdf {
                         (crop_w, crop_h)
                     };
 
-                    let margin_px_x = (target_w as f32) * margins.margin_fraction();
-                    let margin_px_y = (target_h as f32) * margins.margin_fraction();
+                    let margin_px_x = (target_w as f32) * margin_fracs.0;
+                    let margin_px_y = (target_h as f32) * margin_fracs.1;
                     let avail_w = (target_w as f32 - 2.0 * margin_px_x).max(1.0);
                     let avail_h = (target_h as f32 - 2.0 * margin_px_y).max(1.0);
 
@@ -826,6 +847,7 @@ pub fn render_image_gray(
     margins: MarginMode,
     crop: CropRect,
 ) -> Vec<u8> {
+    let m = margins.margin_fraction();
     let mut canvas = vec![255u8; target_w * target_h];
     stream_image_cell_rows(
         img,
@@ -834,7 +856,7 @@ pub fn render_image_gray(
         paper_width_in,
         scale_mode,
         orientation,
-        margins,
+        (m, m),
         crop,
         &mut |y, row| {
             let dst = y * target_w;
@@ -851,7 +873,7 @@ fn stream_image_cell_rows(
     paper_width_in: f32,
     scale_mode: ScaleMode,
     orientation: OrientationMode,
-    margins: MarginMode,
+    margin_fracs: (f32, f32),
     crop: CropRect,
     on_row: &mut dyn FnMut(usize, &[u8]),
 ) {
@@ -885,8 +907,8 @@ fn stream_image_cell_rows(
         src_img
     };
     let (ow, oh) = (oriented.width().max(1) as f32, oriented.height().max(1) as f32);
-    let margin_x = (target_w as f32) * margins.margin_fraction();
-    let margin_y = (target_h as f32) * margins.margin_fraction();
+    let margin_x = (target_w as f32) * margin_fracs.0;
+    let margin_y = (target_h as f32) * margin_fracs.1;
     let avail_w = (target_w as f32 - 2.0 * margin_x).max(1.0);
     let avail_h = (target_h as f32 - 2.0 * margin_y).max(1.0);
 
@@ -985,6 +1007,8 @@ fn stream_document_cell_rows(
     cancel_flag: Option<&AtomicBool>,
     on_row: &mut dyn FnMut(usize, &[u8]),
 ) -> Result<(), String> {
+    let margin_fracs =
+        effective_margin_fractions(cfg.margins, cfg.model, cfg.paper, cfg.envelope_size);
     match &doc.kind {
         DocumentKind::Pdf { cache_path } => {
             #[cfg(target_os = "android")]
@@ -997,7 +1021,7 @@ fn stream_document_cell_rows(
                     cell_paper_w_in,
                     cfg.scale,
                     cfg.orientation,
-                    cfg.margins,
+                    margin_fracs,
                     cfg.crop,
                     cancel_flag,
                     on_row,
@@ -1005,7 +1029,7 @@ fn stream_document_cell_rows(
             }
             #[cfg(not(target_os = "android"))]
             {
-                let _ = (cache_path, page_idx, cell_paper_w_in, cfg, cancel_flag);
+                let _ = (cache_path, page_idx, cell_paper_w_in, cfg, margin_fracs, cancel_flag);
                 let row = vec![245u8; cell_w];
                 for y in 0..cell_h {
                     on_row(y, &row);
@@ -1022,7 +1046,7 @@ fn stream_document_cell_rows(
                     cell_paper_w_in,
                     cfg.scale,
                     cfg.orientation,
-                    cfg.margins,
+                    margin_fracs,
                     cfg.crop,
                     on_row,
                 );
@@ -1069,25 +1093,43 @@ pub struct MonoStripDitherer {
     width: usize,
     height: usize,
     width_bytes: usize,
+    model: PrinterModel,
+    quality: PrintQuality,
     threshold: i32,
     halftone: bool,
     darkness: i32,
+    toner_save: bool,
     out: Vec<u8>,
 }
 
 impl MonoStripDitherer {
     pub fn new(width: usize, height: usize, quality: PrintQuality, darkness: i32) -> Self {
+        Self::new_for_model(width, height, PrinterModel::Lbp1120, quality, darkness, false)
+    }
+
+    pub fn new_for_model(
+        width: usize,
+        height: usize,
+        model: PrinterModel,
+        quality: PrintQuality,
+        darkness: i32,
+        toner_save: bool,
+    ) -> Self {
         let width_bytes = (width + 7) / 8;
         let clamped_darkness = darkness.clamp(1, 9);
+        let effective_ts = model == PrinterModel::Mf4120 && toner_save;
         let threshold = quality_threshold(quality, clamped_darkness);
-        let halftone = !matches!(quality, PrintQuality::TextClean);
+        let halftone = !matches!(quality, PrintQuality::TextClean) || effective_ts;
         Self {
             width,
             height,
             width_bytes,
+            model,
+            quality,
             threshold,
             halftone,
             darkness: clamped_darkness,
+            toner_save: effective_ts,
             out: vec![0u8; width_bytes * height],
         }
     }
@@ -1110,6 +1152,28 @@ impl MonoStripDitherer {
         }
 
         let shift = (self.darkness - 5) * 12;
+        if self.model == PrinterModel::Mf4120 {
+            let (mat, mw, mh) = crate::mf4120_halftones::screen_for(self.quality, self.toner_save);
+            let m_row = &mat[(y % mh) * mw..(y % mh + 1) * mw];
+            for x in 0..self.width {
+                let raw = row[x];
+                if raw >= 250 {
+                    continue;
+                }
+                let p = (raw as i32 - shift).clamp(0, 255);
+                // Software Toner Save lifts pure black (0) to 96 so solids print screened.
+                let tone = if self.toner_save {
+                    96 + (p * (255 - 96)) / 255
+                } else {
+                    p
+                };
+                if tone <= m_row[x % mw] as i32 {
+                    self.out[out_row + (x >> 3)] |= 1 << (7 - (x & 7));
+                }
+            }
+            return;
+        }
+
         let cluster_row = &CLUSTER_8X8[y & 7];
         for x in 0..self.width {
             let raw = row[x];
@@ -1137,24 +1201,48 @@ fn render_sheet_mono_into(
     cfg: RenderConfig,
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, String> {
+    let started = std::time::Instant::now();
     let mono = render_sheet_mono_pass(doc, sheet_pages, target_w, target_h, cfg, cancel_flag)?;
-    if cfg.quality == PrintQuality::TextClean && !sheet_pages.is_empty() && target_w > 0 && target_h > 0 {
-        let black_pixels: u64 = mono.iter().map(|b| b.count_ones() as u64).sum();
-        let total_pixels = (target_w * target_h) as f64;
-        if (black_pixels as f64) / total_pixels > TEXT_MODE_PHOTO_BLACK_FRACTION {
+    let total_pixels = (target_w * target_h).max(1) as f64;
+    let black_pixels = |buf: &[u8]| -> u64 { buf.iter().map(|b| b.count_ones() as u64).sum() };
+
+    let mut out = mono;
+    let mut fell_back = false;
+    if cfg.quality == PrintQuality::TextClean
+        && !(cfg.model == PrinterModel::Mf4120 && cfg.toner_save)
+        && !sheet_pages.is_empty()
+        && target_w > 0
+        && target_h > 0
+    {
+        let frac = (black_pixels(&out) as f64) / total_pixels;
+        if frac > TEXT_MODE_PHOTO_BLACK_FRACTION {
+            fell_back = true;
             let mut fallback_cfg = cfg;
             fallback_cfg.quality = PrintQuality::Graphics;
-            return render_sheet_mono_pass(
+            out = render_sheet_mono_pass(
                 doc,
                 sheet_pages,
                 target_w,
                 target_h,
                 fallback_cfg,
                 cancel_flag,
-            );
+            )?;
         }
     }
-    Ok(mono)
+
+    if target_w >= 2000 {
+        let black_pct = (black_pixels(&out) as f64) * 100.0 / total_pixels;
+        let ms = started.elapsed().as_millis();
+        diag::log_line(
+            "RENDER",
+            &format!(
+                "pages={sheet_pages:?} quality={:?} {}x{} black={black_pct:.1}% fallback={fell_back} ms={ms}",
+                cfg.quality, target_w, target_h
+            ),
+        );
+    }
+
+    Ok(out)
 }
 
 fn render_sheet_mono_pass(
@@ -1165,7 +1253,14 @@ fn render_sheet_mono_pass(
     cfg: RenderConfig,
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, String> {
-    let mut ditherer = MonoStripDitherer::new(target_w, target_h, cfg.quality, cfg.darkness);
+    let mut ditherer = MonoStripDitherer::new_for_model(
+        target_w,
+        target_h,
+        cfg.model,
+        cfg.quality,
+        cfg.darkness,
+        cfg.toner_save,
+    );
     if sheet_pages.is_empty() {
         return Ok(ditherer.into_mono());
     }

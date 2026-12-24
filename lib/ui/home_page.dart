@@ -461,6 +461,132 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
     return cont == true;
   }
 
+  Future<void> _openPrintLogsSheet() async {
+    var logs = await CanonBridge.getPrintLogs();
+    if (!mounted) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: OneUiColors.cardSurface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (sheetCtx) {
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            final display = logs.trim().isEmpty
+                ? 'No print logs yet. Run a print job to capture diagnostics.'
+                : logs;
+            return SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
+                child: SizedBox(
+                  height: MediaQuery.of(ctx).size.height * 0.65,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          const Icon(
+                            Icons.terminal_rounded,
+                            size: 20,
+                            color: OneUiColors.textPrimary,
+                          ),
+                          const SizedBox(width: 8),
+                          const Expanded(
+                            child: Text(
+                              'Print Logs',
+                              style: TextStyle(
+                                fontSize: 17,
+                                fontWeight: FontWeight.w700,
+                                color: OneUiColors.textPrimary,
+                              ),
+                            ),
+                          ),
+                          TextButton.icon(
+                            onPressed: logs.trim().isEmpty
+                                ? null
+                                : () async {
+                                    await Clipboard.setData(
+                                      ClipboardData(text: logs),
+                                    );
+                                    if (!mounted) return;
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      const SnackBar(
+                                        content: Text('Logs copied'),
+                                      ),
+                                    );
+                                  },
+                            icon: const Icon(Icons.copy_rounded, size: 16),
+                            label: const Text('Copy'),
+                          ),
+                          IconButton(
+                            tooltip: 'Refresh',
+                            onPressed: () async {
+                              final fresh = await CanonBridge.getPrintLogs();
+                              if (!ctx.mounted) return;
+                              setSheetState(() => logs = fresh);
+                            },
+                            icon: const Icon(Icons.refresh_rounded, size: 19),
+                          ),
+                          IconButton(
+                            tooltip: 'Clear',
+                            onPressed: () async {
+                              await CanonBridge.clearPrintLogs();
+                              if (!ctx.mounted) return;
+                              setSheetState(() => logs = '');
+                            },
+                            icon: const Icon(
+                              Icons.delete_outline_rounded,
+                              size: 19,
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: 'Close',
+                            onPressed: () => Navigator.of(ctx).pop(),
+                            icon: const Icon(Icons.close_rounded, size: 19),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      Expanded(
+                        child: Container(
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: OneUiColors.bgBlack,
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(
+                              color: OneUiColors.cardBorder,
+                              width: 1,
+                            ),
+                          ),
+                          child: Directionality(
+                            textDirection: TextDirection.ltr,
+                            child: SingleChildScrollView(
+                              child: SelectableText(
+                                display,
+                                style: const TextStyle(
+                                  fontFamily: 'monospace',
+                                  fontSize: 12,
+                                  height: 1.45,
+                                  color: OneUiColors.textPrimary,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
   Future<void> _startPrintJob(int deviceId) async {
     final docPages = _doc?.pageCount ?? 1;
     final err = await CanonBridge.validatePageRange(
@@ -648,11 +774,16 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
 
   String _summaryText() {
     final parts = <String>[
-      _settings.paper.label,
+      if (_settings.model == PrinterModel.mf4120 &&
+          _settings.paper == PaperType.envelope)
+        _settings.envelopeSize.label
+      else
+        _settings.paper.label,
       '600 DPI',
       '${_settings.copies}x',
       if (_doc == null) 'Test',
       if (_settings.nup != NUpMode.one) _settings.nup.label,
+      if (_settings.effectiveTonerSave) 'TS',
       if (_settings.darkness != 5) 'D${_settings.darkness}',
       if (!_settings.crop.isFull) 'Crop',
     ];
@@ -707,6 +838,7 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
                         HomeHeader(
                           statusColor: statusCol,
                           badgeText: _badgeText(),
+                          onOpenLogs: _openPrintLogsSheet,
                         ),
                         const SizedBox(height: 14),
                         _buildPrinterCard(),
@@ -1051,10 +1183,7 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
                               child: RepaintBoundary(
                                 child: AspectRatio(
                                   aspectRatio:
-                                      1.0 /
-                                      _settings.paper.aspectRatioFor(
-                                        _settings.model,
-                                      ),
+                                      1.0 / _settings.previewAspectRatio,
                                   child: Container(
                                     color: Colors.white,
                                     padding: const EdgeInsets.all(4),
@@ -1392,6 +1521,24 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
             );
           }).toList(),
         ),
+        if (_settings.model == PrinterModel.mf4120 &&
+            _settings.paper == PaperType.envelope) ...[
+          const SizedBox(height: 10),
+          const SectionLabel('Envelope Size'),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: EnvelopeSize.values.map((e) {
+              return OneUiChip(
+                label: e.label,
+                active: _settings.envelopeSize == e,
+                onTap: () =>
+                    _updateSettings(_settings.copyWith(envelopeSize: e)),
+              );
+            }).toList(),
+          ),
+        ],
         const SizedBox(height: 14),
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -1491,13 +1638,24 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
         const SizedBox(height: 8),
         Wrap(
           spacing: 6,
-          children: PrintQuality.values.map((q) {
-            return OneUiChip(
-              label: q.label,
-              active: _settings.quality == q,
-              onTap: () => _updateSettings(_settings.copyWith(quality: q)),
-            );
-          }).toList(),
+          runSpacing: 6,
+          children: [
+            ...PrintQuality.values.map((q) {
+              return OneUiChip(
+                label: q.label,
+                active: _settings.quality == q,
+                onTap: () => _updateSettings(_settings.copyWith(quality: q)),
+              );
+            }),
+            if (_settings.model == PrinterModel.mf4120)
+              OneUiChip(
+                label: 'Toner Save',
+                active: _settings.tonerSave,
+                onTap: () => _updateSettings(
+                  _settings.copyWith(tonerSave: !_settings.tonerSave),
+                ),
+              ),
+          ],
         ),
         const SizedBox(height: 14),
         Row(
@@ -1553,7 +1711,11 @@ class _CanonPrintHomePageState extends State<CanonPrintHomePage>
               ),
             ),
             OneUiChip(
-              label: 'Margin: ${_settings.margins.label}',
+              label:
+                  (_settings.model == PrinterModel.mf4120 &&
+                      _settings.margins == MarginMode.none)
+                  ? 'Margin: Min safe'
+                  : 'Margin: ${_settings.margins.label}',
               active: _settings.margins != MarginMode.normal,
               onTap: () => _updateSettings(
                 _settings.copyWith(margins: _settings.margins.next()),

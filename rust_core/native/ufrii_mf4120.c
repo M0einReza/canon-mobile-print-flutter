@@ -81,7 +81,7 @@ static void sb_append_data_chunks(StreamBuf *b, const uint8_t *data, uint32_t da
     uint32_t rem = data_len;
     uint32_t sent = 0;
     while (rem > 0) {
-        uint32_t chunk = (rem > 4096) ? 4096 : rem;
+        uint32_t chunk = (rem > 32768) ? 32768 : rem;
         uint16_t plen = (uint16_t)(chunk + 1);
         uint8_t hdr[20] = {
             0xcd, 0xca, 0x10, 0x02, 0x00, 0x1a, 0x00, 0x01,

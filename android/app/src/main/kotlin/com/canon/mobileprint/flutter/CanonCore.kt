@@ -30,6 +30,8 @@ object CanonCore {
         marginIdx: Int,
         qualityIdx: Int,
         darkness: Int,
+        envelopeSizeIdx: Int,
+        tonerSave: Boolean,
         nupCount: Int,
         cropL: Float,
         cropT: Float,
@@ -51,6 +53,8 @@ object CanonCore {
         marginIdx: Int,
         qualityIdx: Int,
         darkness: Int,
+        envelopeSizeIdx: Int,
+        tonerSave: Boolean,
         nupCount: Int,
         cropL: Float,
         cropT: Float,
@@ -61,4 +65,6 @@ object CanonCore {
     ): String?
 
     external fun nativeCancelAppPrint()
+    external fun nativeGetPrintLogs(): String
+    external fun nativeClearPrintLogs()
 }

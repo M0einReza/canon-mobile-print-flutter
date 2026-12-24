@@ -214,6 +214,8 @@ class CanonBridge {
       'marginIdx': settings.margins.nativeIdx,
       'qualityIdx': settings.quality.nativeIdx,
       'darkness': settings.darkness,
+      'envelopeSizeIdx': settings.envelopeSize.nativeIdx,
+      'tonerSave': settings.effectiveTonerSave,
       'nupCount': settings.nup.count,
       'cropL': settings.crop.left,
       'cropT': settings.crop.top,
@@ -241,6 +243,8 @@ class CanonBridge {
       'marginIdx': settings.margins.nativeIdx,
       'qualityIdx': settings.quality.nativeIdx,
       'darkness': settings.darkness,
+      'envelopeSizeIdx': settings.envelopeSize.nativeIdx,
+      'tonerSave': settings.effectiveTonerSave,
       'nupCount': settings.nup.count,
       'cropL': settings.crop.left,
       'cropT': settings.crop.top,
@@ -253,6 +257,15 @@ class CanonBridge {
 
   static Future<void> cancelPrint() async {
     await _method.invokeMethod<void>('cancelPrint');
+  }
+
+  static Future<String> getPrintLogs() async {
+    final res = await _method.invokeMethod<String>('getPrintLogs');
+    return res ?? '';
+  }
+
+  static Future<void> clearPrintLogs() async {
+    await _method.invokeMethod<void>('clearPrintLogs');
   }
 
   static Future<PrintSettings> loadPrefs() async {

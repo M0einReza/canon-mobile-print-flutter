@@ -36,6 +36,7 @@ pub struct UsbPrinterInfo {
 mod android_impl {
     use super::*;
     use crate::android_ctx::get_env;
+    use crate::diag;
     use jni::JNIEnv;
     use jni::objects::{JByteArray, JObject, JString, JValue};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -709,6 +710,60 @@ mod android_impl {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn drain_mf4120_in(
+        env: &mut JNIEnv,
+        conn: &JObject,
+        eps: &UsbEndpoints,
+        max_reads: usize,
+        timeout_ms: i32,
+        cancel_flag: &AtomicBool,
+        in_pkts: &mut usize,
+        in_bytes: &mut usize,
+        logged: &mut usize,
+        max_log: usize,
+        tag: &str,
+    ) -> Result<usize, String> {
+        let Some(ref in_ep) = eps.in_ep else {
+            return Ok(0);
+        };
+        let mut drained = 0usize;
+        for _ in 0..max_reads {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err("Print job cancelled".to_string());
+            }
+            match bulk_transfer_read_timed(env, conn, in_ep, 512, timeout_ms) {
+                Ok((chunk, _)) => {
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    *in_pkts += 1;
+                    *in_bytes += chunk.len();
+                    drained += chunk.len();
+                    if *logged < max_log {
+                        *logged += 1;
+                        let hex: Vec<String> =
+                            chunk.iter().take(48).map(|b| format!("{b:02x}")).collect();
+                        let suffix = if chunk.len() > 48 { " ..." } else { "" };
+                        diag::log_line(
+                            "USB_IN",
+                            &format!(
+                                "{tag} pkt#{in_pkts} ({}B): {}{suffix}",
+                                chunk.len(),
+                                hex.join(" ")
+                            ),
+                        );
+                    }
+                }
+                Err(e) => {
+                    diag::log_line("USB_IN", &format!("{tag} read err: {e}"));
+                    break;
+                }
+            }
+        }
+        Ok(drained)
+    }
+
     fn send_ufrii_job_bytes(
         env: &mut JNIEnv,
         conn: &JObject,
@@ -719,29 +774,81 @@ mod android_impl {
     ) -> Result<(), String> {
         let total = data.len();
         let mut offset = 0usize;
+        let mut chunks = 0usize;
+        let mut retries = 0usize;
+        let mut in_pkts = 0usize;
+        let mut in_bytes = 0usize;
+        let mut pre_logged = 0usize;
+        let mut retry_logged = 0usize;
+        let mut tx_logged = 0usize;
+        let job_started = Instant::now();
+
+        drain_mf4120_in(
+            env,
+            conn,
+            eps,
+            16,
+            20,
+            cancel_flag,
+            &mut in_pkts,
+            &mut in_bytes,
+            &mut pre_logged,
+            5,
+            "pre",
+        )?;
+
         while offset < total {
             if cancel_flag.load(Ordering::Relaxed) {
+                diag::log_line("USB_OUT", &format!("cancelled at {offset}/{total}"));
                 return Err("Print job cancelled".to_string());
             }
-            let chunk_len = (total - offset).min(16384);
+            let chunk_len = (total - offset).min(8192);
             let slice = &data[offset..offset + chunk_len];
             let mut transferred = -1i32;
             let mut fast_fails = 0usize;
-            for _ in 0..150 {
+            for attempt in 0..12 {
                 if cancel_flag.load(Ordering::Relaxed) {
+                    diag::log_line("USB_OUT", &format!("cancelled at {offset}/{total}"));
                     return Err("Print job cancelled".to_string());
                 }
                 let started = Instant::now();
-                transferred = bulk_transfer_slice(env, conn, &eps.out_ep, slice, 15000)?;
+                transferred = bulk_transfer_slice(env, conn, &eps.out_ep, slice, 10000)?;
+                let out_elapsed = started.elapsed();
                 if transferred > 0 {
                     break;
                 }
-                if transferred < 0 && started.elapsed() < Duration::from_millis(100) {
+                retries += 1;
+                if retries <= 5 || retries.is_multiple_of(10) {
+                    diag::log_line(
+                        "USB_OUT",
+                        &format!("retry#{retries} offset={offset}/{total} code={transferred}"),
+                    );
+                }
+                let tag = format!("retry#{retries}@{offset}");
+                drain_mf4120_in(
+                    env,
+                    conn,
+                    eps,
+                    32,
+                    50,
+                    cancel_flag,
+                    &mut in_pkts,
+                    &mut in_bytes,
+                    &mut retry_logged,
+                    10,
+                    &tag,
+                )?;
+                if attempt == 0 || attempt % 3 == 2 {
+                    check_usb_port_status(env, conn, eps.iface_id)?;
+                }
+                if transferred < 0 && out_elapsed < Duration::from_millis(100) {
                     fast_fails += 1;
                     if fast_fails >= 3 {
-                        return Err(format!(
+                        let err = format!(
                             "USB printer disconnected or halted at byte {offset} (code: {transferred})"
-                        ));
+                        );
+                        diag::log_line("USB_OUT", &err);
+                        return Err(err);
                     }
                 } else {
                     fast_fails = 0;
@@ -749,13 +856,41 @@ mod android_impl {
                 thread::sleep(Duration::from_millis(200));
             }
             if transferred <= 0 {
-                return Err(format!(
+                let err = format!(
                     "USB transfer error (code: {transferred}) at byte {offset} of {total}"
-                ));
+                );
+                diag::log_line("USB_OUT", &err);
+                return Err(err);
             }
+            chunks += 1;
             offset += transferred as usize;
             on_progress(offset, total);
+            if chunks == 1 || chunks.is_multiple_of(2) {
+                let tag = format!("tx@{offset}");
+                drain_mf4120_in(
+                    env,
+                    conn,
+                    eps,
+                    16,
+                    5,
+                    cancel_flag,
+                    &mut in_pkts,
+                    &mut in_bytes,
+                    &mut tx_logged,
+                    10,
+                    &tag,
+                )?;
+            }
         }
+        let secs = job_started.elapsed().as_secs_f64().max(0.001);
+        let kbps = (total as f64 / 1024.0) / secs;
+        diag::log_line(
+            "USB_OUT",
+            &format!(
+                "send_ufrii ok bytes={total} chunks={chunks} retries={retries} in_pkts={in_pkts} in_bytes={in_bytes} ms={} ({kbps:.1} KB/s)",
+                job_started.elapsed().as_millis()
+            ),
+        );
         Ok(())
     }
 
@@ -766,6 +901,8 @@ mod android_impl {
         cancel_flag: &AtomicBool,
     ) -> Result<(), String> {
         if let Some(ref in_ep) = eps.in_ep {
+            let mut read_any = false;
+            let mut had_err = false;
             for _ in 0..20 {
                 if cancel_flag.load(Ordering::Relaxed) {
                     return Err("Print job cancelled".to_string());
@@ -775,19 +912,25 @@ mod android_impl {
                         if chunk.is_empty() {
                             break;
                         }
+                        read_any = true;
                         let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
-                        eprintln!(
-                            "MF4120 IN status ({} bytes): {}",
-                            chunk.len(),
-                            hex.join(" ")
+                        diag::log_line(
+                            "USB_IN",
+                            &format!("({}B): {}", chunk.len(), hex.join(" ")),
                         );
                     }
                     Err(e) => {
-                        eprintln!("MF4120 IN drain error: {e}");
+                        had_err = true;
+                        diag::log_line("USB_IN", &format!("drain error: {e}"));
                         break;
                     }
                 }
             }
+            if !read_any && !had_err {
+                diag::log_line("USB_IN", "empty (timeout)");
+            }
+        } else {
+            diag::log_line("USB_IN", "no IN endpoint");
         }
         for _ in 0..4 {
             if cancel_flag.load(Ordering::Relaxed) {
@@ -852,6 +995,7 @@ mod android_impl {
             .unwrap_or(-1);
         let _ = env.exception_clear();
         if n != 1 {
+            diag::log_line("USB_PORT", &format!("GET_PORT_STATUS n={n}"));
             return Ok(());
         }
         let mut status_byte = [0i8; 1];
@@ -860,6 +1004,15 @@ mod android_impl {
             return Ok(());
         }
         let st = status_byte[0] as u8;
+        diag::log_line(
+            "USB_PORT",
+            &format!(
+                "status=0x{st:02x} paper_empty={} no_err={} online={}",
+                (st & 0x20) != 0,
+                (st & 0x08) != 0,
+                (st & 0x10) != 0
+            ),
+        );
         if (st & 0x20) != 0 {
             return Err("Printer paper tray is empty. Please load paper and retry.".to_string());
         }
@@ -967,6 +1120,16 @@ mod android_impl {
                     eps.iface_id
                 )));
             }
+
+            diag::log_line(
+                "USB",
+                &format!(
+                    "claimed iface={} out=0x{:02x} in={:?}",
+                    eps.iface_id,
+                    eps.out_addr,
+                    eps.in_addr.map(|a| format!("0x{a:02x}"))
+                ),
+            );
 
             let run_result = f(env, &conn, &eps);
             let _ = env.exception_clear();

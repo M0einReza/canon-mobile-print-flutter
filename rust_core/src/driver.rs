@@ -118,6 +118,54 @@ impl PaperType {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(i32)]
+pub enum EnvelopeSize {
+    Monarch = 0,
+    #[default]
+    Com10 = 1,
+    Dl = 2,
+    C5 = 3,
+}
+
+impl EnvelopeSize {
+    pub fn from_idx(idx: i32) -> Self {
+        match idx {
+            0 => EnvelopeSize::Monarch,
+            2 => EnvelopeSize::Dl,
+            3 => EnvelopeSize::C5,
+            _ => EnvelopeSize::Com10,
+        }
+    }
+
+    /// Physical `(width_mm, height_mm)` from `MF4100ZK.XPD`.
+    pub fn size_mm(self) -> (f32, f32) {
+        match self {
+            EnvelopeSize::Monarch => (98.4, 190.5),
+            EnvelopeSize::Com10 => (104.7, 241.3),
+            EnvelopeSize::Dl => (110.0, 220.0),
+            EnvelopeSize::C5 => (162.0, 229.0),
+        }
+    }
+}
+
+/// Exact MF4100/MF4120 unprintable `(x_fraction, y_fraction)` margins from `MF4100ZK.XPD`.
+pub fn mf4120_hw_margin_fractions(paper: PaperType, env: EnvelopeSize) -> (f32, f32) {
+    let (w_mm, h_mm, lr_mm, tb_mm) = match paper {
+        PaperType::A4 => (210.0, 297.0, 5.0, 6.0),
+        PaperType::Letter => (215.9, 279.4, 5.0, 6.0),
+        PaperType::Legal => (215.9, 355.6, 5.0, 6.0),
+        PaperType::Executive => (184.2, 266.7, 5.0, 6.0),
+        PaperType::B5 => (182.0, 257.0, 5.0, 6.0),
+        PaperType::A5 => (148.5, 210.0, 5.0, 6.0),
+        PaperType::Envelope => {
+            let (ew, eh) = env.size_mm();
+            (ew, eh, 7.3, 10.0)
+        }
+    };
+    (lr_mm / w_mm, tb_mm / h_mm)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum DuplexMode {

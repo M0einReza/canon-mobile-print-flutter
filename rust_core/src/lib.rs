@@ -1,7 +1,9 @@
 pub mod android_ctx;
 pub mod android_usb;
+pub mod diag;
 pub mod document;
 pub mod driver;
+pub mod mf4120_halftones;
 
 #[cfg(target_os = "android")]
 use android_usb::UsbSupportedModel;
@@ -19,9 +21,11 @@ use document::{
 };
 use document::MonoStripDitherer;
 use document::render_sheet_to_1bit_cancellable;
+#[cfg(any(target_os = "android", test))]
+use driver::EnvelopeSize;
 use driver::{
-    DuplexMode, PaperType, PrinterModel, build_ufrii_job_from_page_streams, encode_capt_page,
-    encode_ufrii_job, encode_ufrii_page_bands,
+    DuplexMode, PaperType, PrinterModel, build_ufrii_job_from_page_streams,
+    encode_capt_page, encode_ufrii_job, encode_ufrii_page_bands,
 };
 #[cfg(target_os = "android")]
 use driver::parse_page_range_strict;
@@ -200,8 +204,14 @@ fn render_batch_sheets_mono(
                 .map(|x| x.0),
             None => {
                 let gray = generate_test_grayscale(width_px, height_lines);
-                let mut ditherer =
-                    MonoStripDitherer::new(width_px, height_lines, PrintQuality::Graphics, 5);
+                let mut ditherer = MonoStripDitherer::new_for_model(
+                    width_px,
+                    height_lines,
+                    model,
+                    PrintQuality::Graphics,
+                    5,
+                    cfg.toner_save,
+                );
                 for y in 0..height_lines {
                     ditherer.push_gray_row(y, &gray[y * width_px..(y + 1) * width_px]);
                 }
@@ -250,6 +260,40 @@ pub fn encode_batch_for_model_cancellable(
     }
 }
 
+fn summarize_ufrii_band_stream(stream: &[u8]) -> (usize, usize, usize, usize) {
+    let mut bands = 0usize;
+    let mut mmr_bands = 0usize;
+    let mut raw_bands = 0usize;
+    let mut max_band_len = 0usize;
+    let mut pos = 0usize;
+    while pos + 20 <= stream.len() {
+        let plen = ((stream[pos + 8] as usize) << 8) | (stream[pos + 9] as usize);
+        if plen == 0 || pos + 20 + plen > stream.len() {
+            break;
+        }
+        let payload = &stream[pos + 20..pos + 20 + plen];
+        if payload.len() >= 18 && payload[0] == 0x01 && payload[1] == 0x62 {
+            bands += 1;
+            let comp = payload[15];
+            if comp == 0x04 {
+                mmr_bands += 1;
+            } else if comp == 0x00 {
+                raw_bands += 1;
+            }
+            let data_len = if payload.len() >= 20 && (payload[17] == 0xa4 || payload[17] == 0x84) {
+                u16::from_be_bytes([payload[18], payload[19]]) as usize
+            } else if payload.len() >= 22 && (payload[17] == 0xa8 || payload[17] == 0x88) {
+                u32::from_be_bytes([payload[18], payload[19], payload[20], payload[21]]) as usize
+            } else {
+                0
+            };
+            max_band_len = max_band_len.max(data_len);
+        }
+        pos += 20 + plen;
+    }
+    (bands, mmr_bands, raw_bands, max_band_len)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn encode_batch_jobs_for_model_cancellable(
     model: PrinterModel,
@@ -270,22 +314,42 @@ pub fn encode_batch_jobs_for_model_cancellable(
         render_batch_sheets_mono(model, paper, doc, cfg, sheets_in_job, cancel_flag)?;
     match model {
         PrinterModel::Lbp1120 => {
+            let started = std::time::Instant::now();
             let job = encode_capt_page(&mono_pages[0], width_bytes, height_lines, job_idx, paper)?;
+            diag::log_line(
+                "ENCODE",
+                &format!(
+                    "lbp1120 job={job_idx} capt={}B ms={}",
+                    job.len(),
+                    started.elapsed().as_millis()
+                ),
+            );
             Some(vec![job])
         }
         PrinterModel::Mf4120 => {
             let mut page_streams = Vec::with_capacity(mono_pages.len());
-            for mono in &mono_pages {
+            for (i, mono) in mono_pages.iter().enumerate() {
                 if let Some(flag) = cancel_flag
                     && flag.load(std::sync::atomic::Ordering::Relaxed)
                 {
                     return None;
                 }
-                page_streams.push(encode_ufrii_page_bands(mono, width_bytes, height_lines)?);
+                let started = std::time::Instant::now();
+                let stream = encode_ufrii_page_bands(mono, width_bytes, height_lines)?;
+                let (bands, mmr, raw, max_band) = summarize_ufrii_band_stream(&stream);
+                diag::log_line(
+                    "ENCODE",
+                    &format!(
+                        "mf4120 sheet={i} stream={}B bands={bands} (mmr={mmr} raw={raw}) max_band={max_band}B ms={}",
+                        stream.len(),
+                        started.elapsed().as_millis()
+                    ),
+                );
+                page_streams.push(stream);
             }
             drop(mono_pages);
 
-            if duplex != DuplexMode::Off {
+            let jobs = if duplex != DuplexMode::Off {
                 let refs: Vec<&[u8]> = page_streams.iter().map(|v| v.as_slice()).collect();
                 let job = build_ufrii_job_from_page_streams(
                     &refs,
@@ -294,7 +358,7 @@ pub fn encode_batch_jobs_for_model_cancellable(
                     paper,
                     duplex,
                 )?;
-                Some(vec![job])
+                vec![job]
             } else {
                 let lens: Vec<usize> = page_streams.iter().map(|v| v.len()).collect();
                 let groups = group_by_size(&lens, MF4120_MAX_JOB_BYTES);
@@ -310,8 +374,17 @@ pub fn encode_batch_jobs_for_model_cancellable(
                         DuplexMode::Off,
                     )?);
                 }
-                Some(jobs)
-            }
+                jobs
+            };
+            let sizes: Vec<usize> = jobs.iter().map(|j| j.len()).collect();
+            diag::log_line(
+                "JOB_BUILD",
+                &format!(
+                    "batch={job_idx} duplex={duplex:?} subjobs={} wire_bytes={sizes:?}",
+                    jobs.len()
+                ),
+            );
+            Some(jobs)
         }
     }
 }
@@ -346,6 +419,8 @@ fn decode_render_config(
     margin_idx: i32,
     quality_idx: i32,
     darkness: i32,
+    envelope_size_idx: i32,
+    toner_save: bool,
     nup_count: i32,
     crop_l: f32,
     crop_t: f32,
@@ -380,11 +455,13 @@ fn decode_render_config(
     RenderConfig {
         model: decode_model(model_idx),
         paper: decode_paper(paper_idx),
+        envelope_size: EnvelopeSize::from_idx(envelope_size_idx),
         scale,
         orientation,
         margins,
         quality,
         darkness: darkness.clamp(1, 9),
+        toner_save,
         nup,
         crop: CropRect {
             left: crop_l,
@@ -707,6 +784,8 @@ mod jni_bridge {
         margin_idx: jint,
         quality_idx: jint,
         darkness: jint,
+        envelope_size_idx: jint,
+        toner_save: jboolean,
         nup_count: jint,
         crop_l: jfloat,
         crop_t: jfloat,
@@ -723,6 +802,8 @@ mod jni_bridge {
                 margin_idx,
                 quality_idx,
                 darkness,
+                envelope_size_idx,
+                toner_save != 0,
                 nup_count,
                 crop_l,
                 crop_t,
@@ -782,6 +863,8 @@ mod jni_bridge {
         margin_idx: jint,
         quality_idx: jint,
         darkness: jint,
+        envelope_size_idx: jint,
+        toner_save: jboolean,
         nup_count: jint,
         crop_l: jfloat,
         crop_t: jfloat,
@@ -802,6 +885,8 @@ mod jni_bridge {
                 margin_idx,
                 quality_idx,
                 darkness,
+                envelope_size_idx,
+                toner_save != 0,
                 nup_count,
                 crop_l,
                 crop_t,
@@ -836,6 +921,15 @@ mod jni_bridge {
             );
             let total_sheets = pages.chunks(cfg.nup.count().max(1)).len() * (copies.max(1) as usize);
             let total_jobs = batch_items.len();
+
+            diag::reset_timer();
+            diag::log_line(
+                "JOB",
+                &format!(
+                    "start model={:?} paper={:?} quality={:?} darkness={} duplex={:?} nup={:?} range=\"{range}\" copies={copies} sheets={total_sheets} batches={total_jobs}",
+                    cfg.model, cfg.paper, cfg.quality, cfg.darkness, requested_duplex, cfg.nup
+                ),
+            );
 
             APP_CANCEL_FLAG.store(false, Ordering::Relaxed);
             emit_progress(
@@ -891,10 +985,35 @@ mod jni_bridge {
             );
 
             match res {
-                Ok(()) => make_jstring(env, &format!("ok\tPrinted {total_sheets} sheet(s)!")),
-                Err(e) => make_jstring(env, &format!("err\t{e}")),
+                Ok(()) => {
+                    diag::log_line("JOB", &format!("done ok sheets={total_sheets}"));
+                    make_jstring(env, &format!("ok\tPrinted {total_sheets} sheet(s)!"))
+                }
+                Err(e) => {
+                    diag::log_line("JOB", &format!("done err: {e}"));
+                    make_jstring(env, &format!("err\t{e}"))
+                }
             }
         })
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn Java_com_canon_mobileprint_flutter_CanonCore_nativeGetPrintLogs(
+        mut env: JNIEnv,
+        _cls: JClass,
+    ) -> jstring {
+        catch_jni_jstring(&mut env, "", |env| {
+            let text = diag::dump();
+            make_jstring(env, &text)
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn Java_com_canon_mobileprint_flutter_CanonCore_nativeClearPrintLogs(
+        _env: JNIEnv,
+        _cls: JClass,
+    ) {
+        let _ = catch_unwind(AssertUnwindSafe(diag::clear));
     }
 
     #[unsafe(no_mangle)]
@@ -984,6 +1103,7 @@ mod jni_bridge {
             let cfg = RenderConfig {
                 model,
                 paper,
+                envelope_size: EnvelopeSize::Com10,
                 scale: match scale_idx {
                     1 => ScaleMode::FillPage,
                     2 => ScaleMode::ActualSize,
@@ -1005,6 +1125,7 @@ mod jni_bridge {
                     _ => PrintQuality::TextClean,
                 },
                 darkness: darkness.clamp(1, 9),
+                toner_save: false,
                 nup: NUpMode::One,
                 crop: CropRect::default(),
             };
@@ -1017,6 +1138,15 @@ mod jni_bridge {
                 &page_indices,
                 NUpMode::One,
                 copies.max(1) as usize,
+            );
+
+            diag::reset_timer();
+            diag::log_line(
+                "JOB",
+                &format!(
+                    "service start model={model:?} paper={paper:?} quality={:?} darkness={} duplex={requested_duplex:?} copies={copies} pages={} batches={}",
+                    cfg.quality, cfg.darkness, doc.page_count, batches.len()
+                ),
             );
 
             let res = android_usb::send_pages_streaming(
@@ -1044,8 +1174,14 @@ mod jni_bridge {
             invalidate_pdf_cache(std::path::Path::new(&path_str));
 
             match res {
-                Ok(()) => std::ptr::null_mut(),
-                Err(e) => make_jstring(env, &e),
+                Ok(()) => {
+                    diag::log_line("JOB", "service done ok");
+                    std::ptr::null_mut()
+                }
+                Err(e) => {
+                    diag::log_line("JOB", &format!("service done err: {e}"));
+                    make_jstring(env, &e)
+                }
             }
         })
     }
@@ -1054,14 +1190,15 @@ mod jni_bridge {
 #[cfg(test)]
 mod tests {
     use super::{
-        CropRect, DuplexMode, MarginMode, NUpMode, OrientationMode, PaperType, PrintQuality,
-        PrinterModel, PrintBatch, RenderConfig, ScaleMode, build_nup_print_batches,
+        CropRect, DuplexMode, EnvelopeSize, MarginMode, NUpMode, OrientationMode, PaperType,
+        PrintQuality, PrinterModel, PrintBatch, RenderConfig, ScaleMode, build_nup_print_batches,
         encode_batch_jobs_for_model_cancellable, group_by_size, sheet_pages_at,
     };
     use crate::document::{
-        DocumentKind, LoadedDocument, MonoStripDitherer, render_image_gray,
-        render_sheet_preview_png, render_sheet_to_1bit,
+        DocumentKind, LoadedDocument, MonoStripDitherer, effective_margin_fractions,
+        render_image_gray, render_sheet_preview_png, render_sheet_to_1bit,
     };
+    use crate::mf4120_halftones;
     use crate::driver::{
         build_ufrii_job_from_mmr, build_ufrii_job_from_page_streams, encode_capt_page,
         encode_mmr_page, encode_ufrii_job, encode_ufrii_page_bands, parse_page_range_strict,
@@ -1347,11 +1484,13 @@ mod tests {
         let cfg = RenderConfig {
             model: PrinterModel::Lbp1120,
             paper: PaperType::A4,
+            envelope_size: EnvelopeSize::Com10,
             scale: ScaleMode::FitPage,
             orientation: OrientationMode::Auto,
             margins: MarginMode::Normal,
             quality: PrintQuality::TextClean,
             darkness: 5,
+            toner_save: false,
             nup: NUpMode::Four,
             crop: CropRect::default(),
         };
@@ -1418,11 +1557,13 @@ mod tests {
         let cfg = RenderConfig {
             model: PrinterModel::Mf4120,
             paper: PaperType::A4,
+            envelope_size: EnvelopeSize::Com10,
             scale: ScaleMode::FitPage,
             orientation: OrientationMode::Auto,
             margins: MarginMode::Normal,
             quality: PrintQuality::TextClean,
             darkness: 5,
+            toner_save: false,
             nup: NUpMode::Two,
             crop: CropRect::default(),
         };
@@ -1484,11 +1625,13 @@ mod tests {
         let cfg = RenderConfig {
             model: PrinterModel::Mf4120,
             paper: PaperType::A4,
+            envelope_size: EnvelopeSize::Com10,
             scale: ScaleMode::FillPage,
             orientation: OrientationMode::Auto,
             margins: MarginMode::None,
             quality: PrintQuality::TextClean,
             darkness: 5,
+            toner_save: false,
             nup: NUpMode::One,
             crop: CropRect::default(),
         };
@@ -1533,11 +1676,13 @@ mod tests {
         let cfg = RenderConfig {
             model: PrinterModel::Mf4120,
             paper: PaperType::A4,
+            envelope_size: EnvelopeSize::Com10,
             scale: ScaleMode::FitPage,
             orientation: OrientationMode::Auto,
             margins: MarginMode::Normal,
             quality: PrintQuality::Graphics,
             darkness: 5,
+            toner_save: false,
             nup: NUpMode::One,
             crop: CropRect::default(),
         };
@@ -1571,7 +1716,7 @@ mod tests {
             assert_eq!(payload[0], 0x01);
             if remaining_data > 0 {
                 let chunk_len = payload.len() - 1;
-                assert!(chunk_len <= 4096);
+                assert!(chunk_len <= 32768);
                 assert!(chunk_len <= remaining_data);
                 remaining_data -= chunk_len;
             } else {
@@ -1723,5 +1868,119 @@ mod tests {
         ]));
         // Transition marker [0x01, 0x13, 0x03] appears for the appended blank back page.
         assert!(duplex_pad_job.windows(3).any(|w| w == [0x01, 0x13, 0x03]));
+    }
+
+    #[test]
+    fn mf4120_factory_halftones_are_monotonic_and_distinct() {
+        let res = mf4120_halftones::screen_for(PrintQuality::Graphics, true);
+        let grad = mf4120_halftones::screen_for(PrintQuality::Graphics, false);
+        let tone = mf4120_halftones::screen_for(PrintQuality::Photo, false);
+        assert_eq!((res.1, res.2, res.0.len()), (16, 16, 256));
+        assert_eq!((grad.1, grad.2, grad.0.len()), (24, 24, 576));
+        assert_eq!((tone.1, tone.2, tone.0.len()), (16, 16, 256));
+        assert_ne!(res.0, tone.0);
+
+        for (name, (mat, w, h)) in [("resolution", res), ("gradation", grad), ("tone", tone)] {
+            let black_pct = |p: u8| -> f64 {
+                let c = mat.iter().filter(|&&t| p <= t).count();
+                (c as f64) * 100.0 / ((w * h) as f64)
+            };
+            assert_eq!(black_pct(255), 0.0, "{name}: pure white must stay 0% black");
+            assert!(
+                black_pct(0) > 99.0,
+                "{name}: pure black must cover ~100%, got {}",
+                black_pct(0)
+            );
+            assert!(
+                black_pct(235) < black_pct(128) && black_pct(128) < black_pct(15),
+                "{name}: tone curve must be monotonic"
+            );
+        }
+    }
+
+    #[test]
+    fn mf4120_ditherer_uses_factory_screens_toner_save_and_keeps_lbp1120_unchanged() {
+        let w = 48usize;
+        let h = 48usize;
+        let gray_row = vec![128u8; w];
+        let black_row = vec![0u8; w];
+        let white_row = vec![255u8; w];
+
+        let run = |model, quality, toner_save, row: &[u8]| -> Vec<u8> {
+            let mut d = MonoStripDitherer::new_for_model(w, h, model, quality, 5, toner_save);
+            for y in 0..h {
+                d.push_gray_row(y, row);
+            }
+            d.into_mono()
+        };
+        let count_black = |b: &[u8]| -> u64 { b.iter().map(|x| x.count_ones() as u64).sum() };
+
+        // MF4120 Graphics (24x24 Gradation) differs from Photo (16x16 Color Tone).
+        let mf_grad = run(PrinterModel::Mf4120, PrintQuality::Graphics, false, &gray_row);
+        let mf_photo = run(PrinterModel::Mf4120, PrintQuality::Photo, false, &gray_row);
+        assert_ne!(mf_grad, mf_photo);
+
+        // LBP-1120 keeps legacy CLUSTER_8X8 output identically.
+        let lbp_legacy = {
+            let mut d = MonoStripDitherer::new(w, h, PrintQuality::Graphics, 5);
+            for y in 0..h {
+                d.push_gray_row(y, &gray_row);
+            }
+            d.into_mono()
+        };
+        let lbp_new = run(PrinterModel::Lbp1120, PrintQuality::Graphics, true, &gray_row);
+        assert_eq!(lbp_legacy, lbp_new);
+        assert_ne!(lbp_legacy, mf_grad);
+
+        // Toner Save screens solid black (strictly fewer black bits) while keeping pure white clean.
+        let mf_solid = run(PrinterModel::Mf4120, PrintQuality::TextClean, false, &black_row);
+        let mf_ts = run(PrinterModel::Mf4120, PrintQuality::TextClean, true, &black_row);
+        assert!(count_black(&mf_ts) < count_black(&mf_solid));
+        assert!(count_black(&mf_ts) > 0);
+        assert_eq!(
+            count_black(&run(PrinterModel::Mf4120, PrintQuality::TextClean, true, &white_row)),
+            0
+        );
+    }
+
+    #[test]
+    fn mf4120_effective_margin_floors_match_xpd_spec() {
+        let (ax, ay) = effective_margin_fractions(
+            MarginMode::None,
+            PrinterModel::Mf4120,
+            PaperType::A4,
+            EnvelopeSize::Com10,
+        );
+        assert!((ax - 5.0 / 210.0).abs() < 1e-4);
+        assert!((ay - 6.0 / 297.0).abs() < 1e-4);
+
+        let (nx, ny) = effective_margin_fractions(
+            MarginMode::Narrow,
+            PrinterModel::Mf4120,
+            PaperType::A4,
+            EnvelopeSize::Com10,
+        );
+        assert!(nx >= 5.0 / 210.0 - 1e-4);
+        assert!(ny >= 6.0 / 297.0 - 1e-4);
+
+        let (ex, ey) = effective_margin_fractions(
+            MarginMode::None,
+            PrinterModel::Mf4120,
+            PaperType::Envelope,
+            EnvelopeSize::Com10,
+        );
+        assert!((ex - 7.3 / 104.7).abs() < 1e-4);
+        assert!((ey - 10.0 / 241.3).abs() < 1e-4);
+
+        // LBP-1120 margins remain untouched.
+        assert_eq!(
+            effective_margin_fractions(
+                MarginMode::None,
+                PrinterModel::Lbp1120,
+                PaperType::A4,
+                EnvelopeSize::Com10,
+            ),
+            (0.0, 0.0)
+        );
     }
 }

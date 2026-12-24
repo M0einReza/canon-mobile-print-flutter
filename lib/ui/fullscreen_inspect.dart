@@ -317,9 +317,7 @@ class _FullscreenInspectPageState extends State<FullscreenInspectPage>
                   pngBytes: _png,
                   pageKey: _page,
                   heroTag: 'sheet-preview',
-                  aspectRatio: widget.settings.paper.aspectRatioFor(
-                    widget.settings.model,
-                  ),
+                  aspectRatio: widget.settings.previewAspectRatio,
                   controller: _ctrl,
                   maxScale: 6.0,
                   doubleTapScale: 2.5,

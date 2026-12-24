@@ -290,6 +290,8 @@ class MainActivity : FlutterActivity() {
                 val marginIdx = call.argument<Int>("marginIdx") ?: 0
                 val qualityIdx = call.argument<Int>("qualityIdx") ?: 0
                 val darkness = call.argument<Int>("darkness") ?: 5
+                val envelopeSizeIdx = call.argument<Int>("envelopeSizeIdx") ?: 1
+                val tonerSave = call.argument<Boolean>("tonerSave") ?: false
                 val nupCount = call.argument<Int>("nupCount") ?: 1
                 val cropL = (call.argument<Number>("cropL")?.toFloat()) ?: 0f
                 val cropT = (call.argument<Number>("cropT")?.toFloat()) ?: 0f
@@ -311,6 +313,8 @@ class MainActivity : FlutterActivity() {
                         marginIdx,
                         qualityIdx,
                         darkness,
+                        envelopeSizeIdx,
+                        tonerSave,
                         nupCount,
                         cropL,
                         cropT,
@@ -335,6 +339,8 @@ class MainActivity : FlutterActivity() {
                 val marginIdx = call.argument<Int>("marginIdx") ?: 0
                 val qualityIdx = call.argument<Int>("qualityIdx") ?: 0
                 val darkness = call.argument<Int>("darkness") ?: 5
+                val envelopeSizeIdx = call.argument<Int>("envelopeSizeIdx") ?: 1
+                val tonerSave = call.argument<Boolean>("tonerSave") ?: false
                 val nupCount = call.argument<Int>("nupCount") ?: 1
                 val cropL = (call.argument<Number>("cropL")?.toFloat()) ?: 0f
                 val cropT = (call.argument<Number>("cropT")?.toFloat()) ?: 0f
@@ -368,6 +374,8 @@ class MainActivity : FlutterActivity() {
                         marginIdx,
                         qualityIdx,
                         darkness,
+                        envelopeSizeIdx,
+                        tonerSave,
                         nupCount,
                         cropL,
                         cropT,
@@ -388,6 +396,15 @@ class MainActivity : FlutterActivity() {
 
             "cancelPrint" -> {
                 CanonCore.nativeCancelAppPrint()
+                result.success(null)
+            }
+
+            "getPrintLogs" -> {
+                result.success(CanonCore.nativeGetPrintLogs())
+            }
+
+            "clearPrintLogs" -> {
+                CanonCore.nativeClearPrintLogs()
                 result.success(null)
             }
 

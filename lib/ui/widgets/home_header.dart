@@ -12,10 +12,12 @@ class HomeHeader extends StatelessWidget {
     super.key,
     required this.statusColor,
     required this.badgeText,
+    this.onOpenLogs,
   });
 
   final Color statusColor;
   final String badgeText;
+  final VoidCallback? onOpenLogs;
 
   @override
   Widget build(BuildContext context) {
@@ -50,6 +52,21 @@ class HomeHeader extends StatelessWidget {
             ],
           ),
         ),
+        if (onOpenLogs != null) ...[
+          IconButton(
+            onPressed: onOpenLogs,
+            tooltip: 'Print Logs',
+            visualDensity: VisualDensity.compact,
+            padding: const EdgeInsets.all(6),
+            constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+            icon: const Icon(
+              Icons.terminal_rounded,
+              size: 19,
+              color: OneUiColors.textSecondary,
+            ),
+          ),
+          const SizedBox(width: 4),
+        ],
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
           decoration: BoxDecoration(
